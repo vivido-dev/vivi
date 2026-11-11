@@ -85,6 +85,25 @@ paused holds the new position until Space is pressed again. Images remain inline
 `-f`/`--fullscreen` is given: then each image is centered on the alternate screen, scaled to fill
 it, until a key is pressed.
 
+For video hosted directly in an SDK GUI pane without a terminal, use
+`vivi --fullscreen FILE`. Fullscreen placement works without a TTY and does not
+request an inline terminal anchor. Terminal playback controls are available only
+when stdin and stdout are terminals.
+
+Audio and video playback can recover when a synchronized native presenter retires
+media while retaining the authenticated control session. Vivi keeps the surface
+and pane, waits for the recovery hold to release, and replaces the affected group
+with its original configurations. Linked members retire before replacement
+channels open, and each keeps its own media epoch. Pause, seek, volume, mute and
+quit remain available while waiting. Explicit seeks override the saved checkpoint;
+paused replacement installs PLAY and PAUSE before priming either member.
+Control-session loss remains a playback error. Native synchronization is still
+under frontend and platform acceptance and is not offered by ordinary native-host attachments.
+
+Run its device-free native conformance tests with
+`cargo test --all-targets --features native-media-testing`. That feature selects
+test support explicitly; normal builds do not gain a native presenter or renderer.
+
 ### File manager previews
 
 `--preview` shows an image or plays video/audio inside a file manager's preview pane, as

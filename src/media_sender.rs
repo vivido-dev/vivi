@@ -153,7 +153,8 @@ impl MediaSender {
             }
         }
     }
-    fn cancel_pending(&mut self) {
+    /// Cancels a write after its generation or track has been retired on control.
+    pub(crate) fn cancel_pending(&mut self) {
         if let Some(channel) = self.active.take() {
             let _ = channel.close();
             // SDK close interrupts both flow waits and native writes independently of writer locks.

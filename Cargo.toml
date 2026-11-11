@@ -9,6 +9,10 @@ readme = "README.md"
 repository = "https://github.com/vivido-dev/vivi"
 build = "build.rs"
 
+[features]
+# Explicit native presenter conformance; ordinary builds keep decoder/render hosting out.
+native-media-testing = ["vivid_sdk/vector-audio", "vivid_sdk/vector-video", "vivid_sdk/testing"]
+
 [dependencies]
 clap = { version = "4.6", features = ["derive", "env"] }
 crossterm = "0.29"
@@ -30,6 +34,7 @@ vvreceive = { version = "0.1", path = "../vvreceive" }
 
 [dev-dependencies]
 vivid_sdk = { version = "1.5", path = "../vivid_sdk", features = ["testing"] }
+tempfile = "3"
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", windows))'.dependencies]
 cpal = "0.18"

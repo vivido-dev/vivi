@@ -230,6 +230,18 @@ impl PaneInput {
         }
     }
 
+    /// Enqueues one command through normal bounded admission in unit tests.
+    #[cfg(all(test, feature = "native-media-testing"))]
+    pub fn command_for_test(&self, command: Command) -> bool {
+        self.commands.push(command)
+    }
+
+    /// Reports whether the coordinator still has queued test commands.
+    #[cfg(all(test, feature = "native-media-testing"))]
+    pub fn commands_pending_for_test(&self) -> bool {
+        !self.commands.pending.lock().unwrap().is_empty()
+    }
+
     /// Input whose stdin already closed, with the pane covered if not `visible`, for tests.
     #[cfg(test)]
     pub fn ended(visible: bool) -> Self {

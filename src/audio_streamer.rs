@@ -143,7 +143,7 @@ pub fn play_in(
         return result.map_err(Into::into);
     }
 
-    let track = match setup_audio_track(client, &surface, &info) {
+    let mut track = match setup_audio_track(client, &surface, &info) {
         Ok(track) => track,
         Err(error) => {
             teardown_audio_surface(client, &surface, None, blank.as_ref(), node_id);
@@ -156,7 +156,7 @@ pub fn play_in(
         path,
         &info,
         &surface,
-        &track,
+        &mut track,
         &mut blank,
         &mut pane,
         ui.as_ref(),
@@ -238,7 +238,7 @@ fn hold_muted_preview(
             }
         }
         // Service transport events even while muted so a closed presenter ends the preview.
-        if let Some(geometry) = take_target_geometry(client, 0)? {
+        if let Some(geometry) = take_target_geometry(client, 0, false)? {
             pane.resize(client, geometry, config.zoom)?;
         }
         thread::sleep(Duration::from_micros(UI_POLL_TIMEOUT_US));
@@ -332,8 +332,49 @@ pub(crate) fn retire_audio_for_seek(
     Ok(())
 }
 
+#[cfg(all(test, feature = "native-media-testing"))]
+#[path = "audio_recovery_native_tests.rs"]
+pub(crate) mod native_recovery_tests;
+#[path = "audio_recovery.rs"]
+mod recovery;
+
 #[allow(clippy::too_many_arguments)]
 fn stream_with_controls(
+    config: &Config,
+    client: &mut VividClient,
+    path: &Path,
+    info: &AudioInfo,
+    surface: &vivid_sdk::Surface,
+    track: &mut Track,
+    blank: &mut Option<Track>,
+    pane: &mut BlankPane,
+    ui: Option<&PlaybackUi>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = recovery::PlaybackState::new();
+    loop {
+        let error = match stream_generations(
+            config, client, path, info, surface, track, blank, pane, ui, &mut state,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(error) => error,
+        };
+        // A media error is recoverable only with the owner's authoritative hold.
+        // Baseline errors and failed control transports retain their normal outcome.
+        if !client.query_track(track).is_ok_and(|status| {
+            status
+                .playback_hold
+                .is_some_and(|hold| hold.recovery_required)
+        }) {
+            return Err(error);
+        }
+        if !recovery::recover(config, client, info, surface, track, pane, ui, &mut state)? {
+            return Ok(());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_generations(
     config: &Config,
     client: &mut VividClient,
     path: &Path,
@@ -343,32 +384,35 @@ fn stream_with_controls(
     blank: &mut Option<Track>,
     pane: &mut BlankPane,
     ui: Option<&PlaybackUi>,
+    state: &mut recovery::PlaybackState,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let origin_us = info.first_pts_us.unwrap_or(0);
-    let mut timeline = PlaybackTimeline::new(0);
-    let mut hold_serial = 0;
-    let mut next_clock_poll = Instant::now();
-    let mut epoch = 1_u32;
-    let mut packet_id = 0_u64;
-    let mut volume_percent = 100_u32;
-    let mut muted = false;
-    let mut generation = 0_u64;
-
     let mut media_sender = crate::media_sender::MediaSender::new()?;
     'generation: loop {
-        if generation != 0 {
-            epoch = epoch
+        if state.generation != 0 {
+            state.epoch = state
+                .epoch
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("audio epoch exhausted"))?;
             // The previous iteration retired its generation before cancelling or dropping it.
-            client.flush(track, epoch)?;
+            client.flush(track, state.epoch)?;
         }
-        generation = generation.saturating_add(1);
+        state.generation = state
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("audio generation counter exhausted"))?;
         let channel = std::sync::Arc::new(client.open_track_channel(track)?);
-        let target_pts_us =
-            origin_us.saturating_add(i64::try_from(timeline.current_us()).unwrap_or(i64::MAX));
+        let target_pts_us = origin_us
+            .saturating_add(i64::try_from(state.timeline.current_us()).unwrap_or(i64::MAX));
+        let paused_primed = state.timeline.is_paused()
+            && track
+                .playback_hold()
+                .is_some_and(|hold| hold.recovery_required);
+        if paused_primed {
+            recovery::prime_paused(client, surface, track, blank.as_ref(), target_pts_us)?;
+        }
         let mut demuxer = AudioDemuxer::open(path)?;
-        if timeline.current_us() != 0 {
+        if state.timeline.current_us() != 0 {
             demuxer.seek_to_us(target_pts_us)?;
         }
         let mut started = false;
@@ -377,7 +421,7 @@ fn stream_with_controls(
 
         while let Some(packet) = demuxer.next_packet()? {
             loop {
-                if let Some(geometry) = take_target_geometry(client, track.id())? {
+                if let Some(geometry) = take_target_geometry(client, track.id(), false)? {
                     pane.resize(client, geometry, config.zoom)?;
                 }
                 if let Some(action) = handle_commands(
@@ -386,26 +430,34 @@ fn stream_with_controls(
                     ui,
                     pane,
                     config.zoom,
-                    &mut volume_percent,
-                    &mut muted,
-                    &mut timeline,
-                    &mut hold_serial,
-                    &mut next_clock_poll,
+                    &mut state.volume_percent,
+                    &mut state.muted,
+                    &mut state.timeline,
+                    &mut state.replacing,
+                    &mut state.hold_serial,
+                    &mut state.next_clock_poll,
                     origin_us,
                     started,
                     info.duration_us,
                 )? {
                     match action {
-                        ControlAction::Seek(target) => {
+                        ControlAction::Seek(target) | ControlAction::Recover(target) => {
+                            if matches!(action, ControlAction::Recover(_)) {
+                                state.replacing = true;
+                            }
+                            if matches!(action, ControlAction::Seek(_)) {
+                                state.requested_seek = Some(target);
+                            }
                             retire_audio_for_seek(client, track)?;
                             channel.close()?;
-                            timeline.seek(target);
+                            state.requested_seek = None;
+                            state.timeline.seek(target);
                             continue 'generation;
                         }
                         ControlAction::Quit => return Ok(()),
                     }
                 }
-                if !timeline.is_paused() || !started {
+                if !state.timeline.is_paused() || !started {
                     break;
                 }
                 thread::sleep(Duration::from_micros(UI_POLL_TIMEOUT_US));
@@ -418,12 +470,13 @@ fn stream_with_controls(
             {
                 continue;
             }
-            packet_id = packet_id
+            state.packet_id = state
+                .packet_id
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("audio packet ID space exhausted"))?;
             packets_this_generation += 1;
             let packet_duration_us = packet.duration_us;
-            media_sender.audio(channel.clone(), epoch, packet_id, packet)?;
+            media_sender.audio(channel.clone(), state.epoch, state.packet_id, packet)?;
             let mut transition = None;
             let send_started = Instant::now();
             let mut waiting_shown = false;
@@ -445,16 +498,26 @@ fn stream_with_controls(
                     ui,
                     pane,
                     config.zoom,
-                    &mut volume_percent,
-                    &mut muted,
-                    &mut timeline,
-                    &mut hold_serial,
-                    &mut next_clock_poll,
+                    &mut state.volume_percent,
+                    &mut state.muted,
+                    &mut state.timeline,
+                    &mut state.replacing,
+                    &mut state.hold_serial,
+                    &mut state.next_clock_poll,
                     origin_us,
                     started,
                     info.duration_us,
                 )?;
-                if matches!(action, Some(ControlAction::Seek(_))) {
+                if matches!(action, Some(ControlAction::Recover(_))) {
+                    state.replacing = true;
+                }
+                if let Some(ControlAction::Seek(target)) = action {
+                    state.requested_seek = Some(target);
+                }
+                if matches!(
+                    action,
+                    Some(ControlAction::Seek(_) | ControlAction::Recover(_))
+                ) {
                     retire_audio_for_seek(client, track)?;
                 }
                 transition = action;
@@ -464,12 +527,16 @@ fn stream_with_controls(
                         "playback transition requested",
                     ));
                 }
-                Ok(timeline.is_paused())
+                Ok(state.timeline.is_paused())
             });
             if let Some(action) = transition {
                 match action {
-                    ControlAction::Seek(target) => {
-                        timeline.seek(target);
+                    ControlAction::Seek(target) | ControlAction::Recover(target) => {
+                        if matches!(action, ControlAction::Recover(_)) {
+                            state.replacing = true;
+                        }
+                        state.requested_seek = None;
+                        state.timeline.seek(target);
                         continue 'generation;
                     }
                     ControlAction::Quit => return Ok(()),
@@ -478,29 +545,33 @@ fn stream_with_controls(
             result??;
             buffered_us = buffered_us.saturating_add(packet_duration_us);
             if !started && buffered_us >= INITIAL_BUFFER_US {
-                start_playback(
-                    client,
-                    surface,
-                    track,
-                    blank,
-                    target_pts_us,
-                    INITIAL_BUFFER_US,
-                )?;
+                if !paused_primed || !state.timeline.is_paused() {
+                    start_playback(
+                        client,
+                        surface,
+                        track,
+                        blank,
+                        target_pts_us,
+                        INITIAL_BUFFER_US,
+                    )?;
+                }
                 started = true;
-                timeline.hold(true, None);
-                if timeline.is_paused() {
-                    client.pause(track)?;
+                state.timeline.hold(true, None);
+                if state.timeline.is_paused() {
+                    if !paused_primed {
+                        client.pause(track)?;
+                    }
                 } else {
-                    timeline.started();
+                    state.timeline.started();
                 }
             }
             if let Some(ui) = ui {
-                ui.set_position_us(timeline.current_us());
+                ui.set_position_us(state.timeline.current_us());
                 ui.redraw()?;
             }
         }
         if packets_this_generation == 0 {
-            if generation == 1 {
+            if state.generation == 1 {
                 return Err(
                     io::Error::new(io::ErrorKind::UnexpectedEof, "audio has no packets").into(),
                 );
@@ -508,20 +579,24 @@ fn stream_with_controls(
             return Ok(());
         }
         if !started {
-            start_playback(
-                client,
-                surface,
-                track,
-                blank,
-                target_pts_us,
-                buffered_us.max(1),
-            )?;
+            if !paused_primed || !state.timeline.is_paused() {
+                start_playback(
+                    client,
+                    surface,
+                    track,
+                    blank,
+                    target_pts_us,
+                    buffered_us.max(1),
+                )?;
+            }
             started = true;
-            timeline.hold(true, None);
-            if timeline.is_paused() {
-                client.pause(track)?;
+            state.timeline.hold(true, None);
+            if state.timeline.is_paused() {
+                if !paused_primed {
+                    client.pause(track)?;
+                }
             } else {
-                timeline.started();
+                state.timeline.started();
             }
         }
         channel.eos()?;
@@ -529,7 +604,7 @@ fn stream_with_controls(
             break;
         }
         loop {
-            let current = timeline.current_us();
+            let current = state.timeline.current_us();
             if let Some(ui) = ui {
                 ui.set_position_us(current.min(info.duration_us.unwrap_or(u64::MAX)));
                 ui.redraw()?;
@@ -540,25 +615,33 @@ fn stream_with_controls(
                 ui,
                 pane,
                 config.zoom,
-                &mut volume_percent,
-                &mut muted,
-                &mut timeline,
-                &mut hold_serial,
-                &mut next_clock_poll,
+                &mut state.volume_percent,
+                &mut state.muted,
+                &mut state.timeline,
+                &mut state.replacing,
+                &mut state.hold_serial,
+                &mut state.next_clock_poll,
                 origin_us,
                 started,
                 info.duration_us,
             )? {
                 match action {
-                    ControlAction::Seek(target) => {
+                    ControlAction::Seek(target) | ControlAction::Recover(target) => {
+                        if matches!(action, ControlAction::Recover(_)) {
+                            state.replacing = true;
+                        }
+                        if matches!(action, ControlAction::Seek(_)) {
+                            state.requested_seek = Some(target);
+                        }
                         retire_audio_for_seek(client, track)?;
-                        timeline.seek(target);
+                        state.requested_seek = None;
+                        state.timeline.seek(target);
                         continue 'generation;
                     }
                     ControlAction::Quit => return Ok(()),
                 }
             }
-            if timeline.is_paused() {
+            if state.timeline.is_paused() {
                 thread::sleep(Duration::from_micros(UI_POLL_TIMEOUT_US));
                 continue;
             }
@@ -585,8 +668,9 @@ fn stream_with_controls(
         }
     }
     client.verbose(format_args!(
-        "audio track {}: EOS after {packet_id} packets",
-        track.id()
+        "audio track {}: EOS after {} packets",
+        track.id(),
+        state.packet_id
     ));
     Ok(())
 }
@@ -594,6 +678,7 @@ fn stream_with_controls(
 #[derive(Debug, Clone, Copy)]
 enum ControlAction {
     Seek(u64),
+    Recover(u64),
     Quit,
 }
 
@@ -607,17 +692,33 @@ fn handle_commands(
     volume_percent: &mut u32,
     muted: &mut bool,
     timeline: &mut PlaybackTimeline,
+    replacing: &mut bool,
     hold_serial: &mut u64,
     next_clock_poll: &mut Instant,
     origin_us: i64,
     started: bool,
     duration_us: Option<u64>,
 ) -> io::Result<Option<ControlAction>> {
+    let restoring = track
+        .playback_hold()
+        .is_some_and(|hold| hold.recovery_required);
+    let available = !restoring
+        || (track.playback_hold().is_some_and(|hold| {
+            hold.reasons
+                & (vivid_protocol::timed::HOLD_DETACHED | vivid_protocol::timed::HOLD_DOWNSTREAM)
+                == 0
+        }) && client
+            .query_track(track)
+            .is_ok_and(|status| status.lifecycle != 6));
+    let control_started = started && available;
     let mut resume = None;
     if let Some(hold) = track.playback_hold()
         && hold.serial > *hold_serial
     {
         *hold_serial = hold.serial;
+        if !hold.recovery_required {
+            *replacing = false;
+        }
         let position = hold
             .position
             .map(|p| p.pts_us.saturating_sub(origin_us).max(0) as u64);
@@ -629,13 +730,13 @@ fn handle_commands(
                 "Buffering"
             });
         }
-        if !hold.held && hold.recovery_required {
-            resume = Some(ControlAction::Seek(
+        if !hold.held && hold.recovery_required && !*replacing {
+            resume = Some(ControlAction::Recover(
                 position.unwrap_or_else(|| timeline.current_us()),
             ));
         }
     }
-    if started
+    if control_started
         && resume.is_none()
         && !timeline.is_paused()
         && track.playback_hold().is_none_or(|hold| !hold.held)
@@ -661,7 +762,7 @@ fn handle_commands(
         match command {
             Command::TogglePause => {
                 if timeline.is_paused() {
-                    if started {
+                    if control_started {
                         let resume_pts_us = origin_us.saturating_add(
                             i64::try_from(timeline.current_us()).unwrap_or(i64::MAX),
                         );
@@ -674,11 +775,11 @@ fn handle_commands(
                     ui.set_paused(false);
                     ui.set_message("Resumed");
                 } else {
-                    if started {
+                    if control_started {
                         client.pause(track)?;
                     }
                     timeline.pause();
-                    if started
+                    if control_started
                         && let Some(position) =
                             crate::playback_ui::paused_position(client, track, origin_us)?
                     {
@@ -709,7 +810,9 @@ fn handle_commands(
             Command::VolumeBy(delta) => {
                 let next = (*volume_percent as i32 + delta).clamp(0, 200) as u32;
                 if client.supports(vivid_protocol::registry::AUDIO_GAIN) {
-                    client.set_audio_gain(track, effective_audio_gain(next, *muted))?;
+                    if available {
+                        client.set_audio_gain(track, effective_audio_gain(next, *muted))?;
+                    }
                     *volume_percent = next;
                     ui.set_volume_percent(Some(next));
                     ui.set_message(format!("Volume {next}%"));
@@ -722,7 +825,10 @@ fn handle_commands(
             Command::ToggleMute => {
                 if client.supports(vivid_protocol::registry::AUDIO_GAIN) {
                     *muted = !*muted;
-                    client.set_audio_gain(track, effective_audio_gain(*volume_percent, *muted))?;
+                    if available {
+                        client
+                            .set_audio_gain(track, effective_audio_gain(*volume_percent, *muted))?;
+                    }
                     ui.set_muted(*muted);
                     ui.set_message(if *muted { "Muted" } else { "Unmuted" });
                 } else {
@@ -746,6 +852,7 @@ fn handle_commands(
 fn take_target_geometry(
     client: &mut VividClient,
     audio_track_id: u64,
+    recovering: bool,
 ) -> io::Result<Option<TerminalGeometry>> {
     let mut changed = false;
     while let Some(event) = client.take_event()? {
@@ -754,7 +861,9 @@ fn take_target_geometry(
                 client.apply_target_changed(&payload)?;
                 changed = true;
             }
-            SessionEvent::TrackLost { object_id, payload } if object_id == audio_track_id => {
+            SessionEvent::TrackLost { object_id, payload }
+                if object_id == audio_track_id && !recovering =>
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
                     payload

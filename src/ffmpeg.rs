@@ -4,7 +4,7 @@
 //! track and forwards encoded access units, timestamps, codec configuration, and keyframe flags.
 
 use std::collections::VecDeque;
-use std::ffi::{CStr, CString, c_int};
+use std::ffi::{CStr, CString, c_char, c_int};
 use std::io;
 use std::path::Path;
 use std::ptr;
@@ -1933,8 +1933,11 @@ fn packet_trim(packet: &AVPacket) -> (u32, u32) {
 }
 
 fn ffmpeg_error(context: &str, code: c_int) -> io::Error {
-    let mut buffer = [0_i8; 256];
+    let mut buffer: [c_char; 256] = [0; 256];
+    // SAFETY: FFmpeg receives the writable buffer's actual capacity and writes
+    // a NUL-terminated error string on success, using the target's C char type.
     let description = if unsafe { av_strerror(code, buffer.as_mut_ptr(), buffer.len()) } == 0 {
+        // SAFETY: av_strerror succeeded and terminated this initialized buffer.
         unsafe { CStr::from_ptr(buffer.as_ptr()) }
             .to_string_lossy()
             .into_owned()
@@ -1988,6 +1991,13 @@ fn check_inspection_deadline(deadline: std::time::Instant) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_error_description_preserves_context_and_termination() {
+        let error = ffmpeg_error("reading sample", AVERROR_EOF);
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(error.to_string(), "reading sample: End of file");
+    }
 
     #[test]
     fn native_interrupt_observes_deadline_and_worker_cancellation() {
