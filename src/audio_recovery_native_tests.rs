@@ -10,10 +10,14 @@ use vivid_sdk::presenter::{
 };
 
 pub(crate) fn fixture() -> (Arc<VirtualVivid>, NativeVectorHost) {
+    fixture_with_media(MediaConfig::default())
+}
+
+pub(crate) fn fixture_with_media(media: MediaConfig) -> (Arc<VirtualVivid>, NativeVectorHost) {
     let presenter = Arc::new(
         VirtualVivid::start_configured_eventless(
             SocketListener::bind("tcp:127.0.0.1:0").unwrap(),
-            PresenterConfig::terminal_with_overlay(MediaConfig::default()),
+            PresenterConfig::terminal_with_overlay(media),
         )
         .unwrap(),
     );

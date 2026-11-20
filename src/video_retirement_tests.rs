@@ -24,6 +24,14 @@ impl Playing {
         Self::pane(presenter, 1, mute)
     }
     fn pane(presenter: &vivid_sdk::presenter::VirtualVivid, pane: u64, mute: bool) -> Self {
+        Self::file(presenter, pane, mute, "recovery.webm")
+    }
+    fn file(
+        presenter: &vivid_sdk::presenter::VirtualVivid,
+        pane: u64,
+        mute: bool,
+        filename: &'static str,
+    ) -> Self {
         let secret = presenter.issue_pane_capability(pane).unwrap();
         let mut producer = vivid_sdk::ProducerConfig {
             endpoint_control: Some(presenter.endpoint()),
@@ -40,7 +48,9 @@ impl Playing {
         let commands = input.clone();
         let cancel = session.cancel_handle();
         let worker = thread::spawn(move || {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recovery.webm");
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures")
+                .join(filename);
             let mut args = vec!["vivi", "--preview", path.to_str().unwrap(), "40", "12"];
             if mute {
                 args.push("--mute");
@@ -636,4 +646,39 @@ fn replacement_advances_each_members_own_media_epoch() {
     );
     cancel_presenter_audio(&mut client, &mut next);
     client.close().unwrap();
+}
+
+#[test]
+fn linked_360p_starts_and_drains_with_the_compositors_64_mib_budget() {
+    let (presenter, mut host) = crate::audio_streamer::native_recovery_tests::fixture_with_media(
+        vivid_sdk::presenter::MediaConfig {
+            aggregate_retained_bytes: 64 * 1024 * 1024,
+            ..Default::default()
+        },
+    );
+    let mut playing = Playing::file(&presenter, 1, false, "linked-360p.webm");
+    until(|| {
+        display(&mut host);
+        playing.check();
+        let tracks = snapshot(&presenter, 1).tracks;
+        tracks.len() == 2
+            && tracks
+                .iter()
+                .all(|track| track.milestones & vivid_protocol::track::MILESTONE_CLOCK_STARTED != 0)
+    });
+    assert!(playing.input.command_for_test(Command::TogglePause));
+    assert!(playing.input.command_for_test(Command::SeekTo(500_000)));
+    until(|| {
+        display(&mut host);
+        playing.check();
+        snapshot(&presenter, 1).tracks.iter().any(|track| {
+            track.kind == "video"
+                && track.inner_channel_generation > 1
+                && track.test_position.as_ref().is_some_and(|position| {
+                    !position.playing && position.presented_pts_us >= 500_000
+                })
+        })
+    });
+    assert!(playing.input.command_for_test(Command::TogglePause));
+    playing.finish(Some(&mut host));
 }

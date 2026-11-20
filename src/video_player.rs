@@ -47,7 +47,10 @@ const PAUSED_PRE_ROLL_POLL: Duration = Duration::from_millis(2);
 /// How long a paused seek keeps waiting for that credit past its target before calling the
 /// presenter's silence the end of the pre-roll rather than ordinary relay pacing.
 const AUDIO_START_TIMEOUT: Duration = Duration::from_secs(5);
-const MAXIMUM_LATENCY_US: u64 = 2_000_000;
+// All video PLAY paths use the same ceiling as the declared track. This leaves
+// room for six queued 24 fps pictures beyond the current picture, including
+// the 100 ms linked-audio startup interval.
+const MAXIMUM_LATENCY_US: u64 = 250_000;
 const PLAYBACK_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a seek's pre-roll may still be in flight before its silence means end of file.
 const SEEK_OUTPUT_GRACE: Duration = Duration::from_secs(2);

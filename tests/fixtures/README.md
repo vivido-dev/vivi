@@ -24,3 +24,14 @@ ffmpeg -nostdin -hide_banner -loglevel error \
   -c:a libopus -b:a 24k -map_metadata -1 \
   -fflags +bitexact -flags:v +bitexact -flags:a +bitexact recovery.webm
 ```
+
+`linked-360p.webm` contains two seconds of blue 640×360 VP9 at 24 fps and
+silent stereo Opus. The native playback regression checks that the compositor's
+64 MiB budget admits both tracks and that the producer plays to completion.
+
+```sh
+ffmpeg -f lavfi -i color=c=blue:s=640x360:r=24:d=2 -f lavfi -i anullsrc=r=48000:cl=stereo \
+  -t 2 -c:v libvpx-vp9 -threads 1 -b:v 100k -pix_fmt yuv420p -colorspace bt709 \
+  -color_trc bt709 -color_primaries bt709 -color_range tv -c:a libopus -b:a 16k \
+  -map_metadata -1 -fflags +bitexact -flags:v +bitexact -flags:a +bitexact linked-360p.webm
+```

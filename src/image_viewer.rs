@@ -546,8 +546,15 @@ pub(crate) fn send_full_raster_frame(
 ) -> io::Result<()> {
     let channel = session.open_track_channel(track)?;
     channel.send_raster(1, 1, rgba, false)?;
-    // A still image is retained after clean EOS; bare socket EOF would lose the live track.
+    // The last channel handle shuts down both socket halves. Keep it alive
+    // until the presenter has consumed EOS and retained the still.
     channel.eos()?;
+    session.wait_track(
+        track,
+        TrackWaitCondition::MilestoneSet,
+        Some(vivid_sdk::MILESTONE_EOS_ACCEPTED),
+        timeout_us(PRESENTATION_TIMEOUT),
+    )?;
     Ok(())
 }
 
