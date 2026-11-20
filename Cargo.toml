@@ -30,7 +30,7 @@ unicode-width = "0.2"
 unicode-segmentation = "1"
 flate2 = "1"
 getrandom = "0.4"
-resvg = "0.49"
+resvg = "0.50"
 sha2 = "0.11"
 vivid_protocol = { version = "1.5.13", path = "../vivid_protocol" }
 vivid_sdk = { version = "1.5", path = "../vivid_sdk" }
