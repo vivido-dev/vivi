@@ -1,6 +1,6 @@
 [package]
 name = "vivi"
-version = "0.3.6"
+version = "0.3.7"
 authors = ["Wensheng Wang <wenshengwang@gmail.com>"]
 edition = "2024"
 description = "A Vivid Protocol image viewer and media player for the Vivido terminal"
@@ -11,7 +11,11 @@ build = "build.rs"
 
 [features]
 # Explicit native presenter conformance; ordinary builds keep decoder/render hosting out.
-native-media-testing = ["vivid_sdk/vector-audio", "vivid_sdk/vector-video", "vivid_sdk/testing"]
+native-media-testing = [
+  "vivid_sdk/vector-audio",
+  "vivid_sdk/vector-video",
+  "vivid_sdk/testing",
+]
 
 [dependencies]
 clap = { version = "4.6", features = ["derive", "env"] }
@@ -28,7 +32,7 @@ flate2 = "1"
 getrandom = "0.4"
 resvg = "0.49"
 sha2 = "0.11"
-vivid_protocol = { version = "1.5.12", path = "../vivid_protocol" }
+vivid_protocol = { version = "1.5.13", path = "../vivid_protocol" }
 vivid_sdk = { version = "1.5", path = "../vivid_sdk" }
 vvreceive = { version = "0.1", path = "../vvreceive" }
 
