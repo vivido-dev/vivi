@@ -686,7 +686,9 @@ pub fn play_in(
     let mut resume_serial = 0;
     let mut seek_target_primed = false;
     let mut native_primed = false;
-    let mut replacing = false;
+    // Only suppress recovery belonging to this replacement. A later hide/show
+    // can arrive before we observe the previous hold being cleared.
+    let mut replacing = None;
     let timeline_origin_us = info.first_pts_us.unwrap_or(0);
     let mut timeline = PlaybackTimeline::new(0);
     let mut play_start_override = None;
@@ -708,7 +710,7 @@ pub fn play_in(
                 .playback_hold()
                 .is_some_and(|hold| !hold.recovery_required)
             {
-                replacing = false;
+                replacing = None;
             }
 
             let skipping = forward_seek.is_some();
@@ -731,7 +733,9 @@ pub fn play_in(
                         local_audio: &mut local_audio,
                     },
                 )?;
-                replacing |= native_primed;
+                if native_primed {
+                    replacing = video_track.playback_hold().map(|hold| hold.serial);
+                }
                 if native_primed
                     && client.supports(vivid_protocol::registry::AUDIO_GAIN)
                     && let Some(audio) = presenter_audio.as_ref()
@@ -813,7 +817,7 @@ pub fn play_in(
                         if let Some(hold) = video_track.playback_hold()
                             && hold.serial > hold_serial
                             && hold.serial > resume_serial
-                            && !replacing
+                            && replacing.is_none_or(|serial| hold.serial > serial)
                             && !hold.held
                             && hold.recovery_required
                         {
@@ -998,7 +1002,9 @@ pub fn play_in(
                                     local_audio: &mut local_audio,
                                 },
                             )?;
-                        replacing |= native_primed;
+                        if native_primed {
+                            replacing = video_track.playback_hold().map(|hold| hold.serial);
+                        }
                         if native_primed
                             && client.supports(vivid_protocol::registry::AUDIO_GAIN)
                             && let Some(audio) = presenter_audio.as_ref()
@@ -1141,7 +1147,7 @@ pub fn play_in(
                             ui.set_position_us(timeline.current_us());
                             ui.redraw()?;
                         }
-                        if !hold.held && hold.recovery_required && hold.serial > resume_serial && !replacing {
+                        if !hold.held && hold.recovery_required && hold.serial > resume_serial && replacing.is_none_or(|serial| hold.serial > serial) {
                             resume_serial = hold.serial;
                             resume_seek = Some(hold.position.map_or_else(|| timeline_origin_us.saturating_add(
                                 i64::try_from(timeline.current_us()).unwrap_or(i64::MAX)), |position| position.pts_us));
@@ -1732,7 +1738,9 @@ pub fn play_in(
                             local_audio: &mut local_audio,
                         },
                     )?;
-                    replacing |= native_primed;
+                    if native_primed {
+                        replacing = video_track.playback_hold().map(|hold| hold.serial);
+                    }
                     if native_primed
                         && client.supports(vivid_protocol::registry::AUDIO_GAIN)
                         && let Some(audio) = presenter_audio.as_ref()
@@ -1886,7 +1894,9 @@ pub fn play_in(
                             local_audio: &mut local_audio,
                         },
                     )?;
-                    replacing |= native_primed;
+                    if native_primed {
+                        replacing = video_track.playback_hold().map(|hold| hold.serial);
+                    }
                     if native_primed
                         && client.supports(vivid_protocol::registry::AUDIO_GAIN)
                         && let Some(audio) = presenter_audio.as_ref()
@@ -1978,7 +1988,7 @@ pub fn play_in(
                     (columns, rows) = size;
                 }
                 resume_seek = Some(resume.target);
-                replacing = true;
+                replacing = video_track.playback_hold().map(|hold| hold.serial);
             }
         }
     }
@@ -2012,7 +2022,7 @@ fn wait_for_playback_end(
     columns: &mut u32,
     rows: &mut u32,
     overall_timeout: Duration,
-    replacing: &mut bool,
+    replacing: &mut Option<u64>,
 ) -> io::Result<WaitOutcome> {
     let mut deadline = Instant::now()
         .checked_add(overall_timeout)
@@ -2035,7 +2045,7 @@ fn wait_for_playback_end(
             .playback_hold()
             .is_some_and(|hold| !hold.recovery_required)
         {
-            *replacing = false;
+            *replacing = None;
         }
         let now = Instant::now();
         if buffering || track.playback_hold().is_some_and(|hold| hold.held) {
@@ -2178,7 +2188,7 @@ fn wait_for_playback_end(
             && !hold.held
             && hold.recovery_required
             && hold.serial > observed_hold_serial
-            && !*replacing
+            && replacing.is_none_or(|serial| hold.serial > serial)
         {
             return Ok(WaitOutcome::Seek(hold.position.map_or_else(
                 || timeline.current_us(),
@@ -3199,7 +3209,7 @@ fn start_video_playback(
         .as_ref()
         .is_some_and(|audio| audio.progress.snapshot().failed)
     {
-        if retirement::needs_restart(client, video, true) {
+        if retirement::needs_restart(client, video, video.playback_hold().map(|hold| hold.serial)) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
                 "native audio retirement",
@@ -3335,7 +3345,7 @@ fn replace_video_channel(
 fn take_video_recovery(
     channel: &TrackChannel,
     resume_serial: &mut u64,
-    replacing: bool,
+    replacing: Option<u64>,
 ) -> io::Result<Option<VideoRecovery>> {
     let mut recovery = None;
     while let Some(event) = channel.take_event()? {
@@ -3349,7 +3359,7 @@ fn take_video_recovery(
                         continue;
                     }
                     *resume_serial = serial;
-                    if replacing {
+                    if replacing.is_some_and(|active| serial <= active) {
                         continue;
                     }
                 }

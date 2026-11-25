@@ -26,11 +26,16 @@ impl AudioIdentity {
     }
 }
 
-pub(super) fn needs_restart(client: &vivid_sdk::Session, video: &Track, replacing: bool) -> bool {
+pub(super) fn needs_restart(
+    client: &vivid_sdk::Session,
+    video: &Track,
+    replacing: Option<u64>,
+) -> bool {
     client.query_track(video).is_ok_and(|status| {
         status.playback_hold.is_some_and(|hold| {
             hold.recovery_required
-                && (!replacing
+                && (hold.held
+                    || replacing.is_none_or(|serial| hold.serial > serial)
                     || status.lifecycle == 6
                     || hold.reasons
                         & (vivid_protocol::timed::HOLD_DETACHED
@@ -40,10 +45,11 @@ pub(super) fn needs_restart(client: &vivid_sdk::Session, video: &Track, replacin
     })
 }
 
-pub(super) fn pending(video: &Track, replacing: bool) -> bool {
+pub(super) fn pending(video: &Track, replacing: Option<u64>) -> bool {
     video.playback_hold().is_some_and(|hold| {
         hold.recovery_required
-            && (!replacing
+            && (hold.held
+                || replacing.is_none_or(|serial| hold.serial > serial)
                 || hold.reasons
                     & (vivid_protocol::timed::HOLD_DETACHED
                         | vivid_protocol::timed::HOLD_DOWNSTREAM)
@@ -324,4 +330,88 @@ pub(super) fn replace(
         *local_audio = Some(audio_player::prepare_video(path, Some(target_pts))?);
     }
     Ok((audio, true, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vivid_sdk::presenter::{MediaConfig, PresenterConfig, SocketListener, VirtualVivid};
+
+    #[test]
+    fn a_new_visibility_hold_supersedes_replacement_without_touching_the_same_id_peer() {
+        let presenter = VirtualVivid::start_configured_eventless(
+            SocketListener::bind("tcp:127.0.0.1:0").unwrap(),
+            PresenterConfig::terminal_with_overlay(MediaConfig::default()),
+        )
+        .unwrap();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recovery.webm");
+        let info = VideoDemuxer::inspect(&path).unwrap();
+        let mut owners = Vec::new();
+        for pane in [1, 2] {
+            presenter.update_metrics(pane, 80, 24, (8, 16));
+            let secret = presenter.issue_pane_capability(pane).unwrap();
+            let mut client = VividClient::from_session(
+                vivid_sdk::Session::connect(vivid_sdk::ProducerConfig {
+                    endpoint_control: Some(presenter.endpoint()),
+                    authentication: vivid_sdk::ProducerAuthentication::root_hex(&secret).unwrap(),
+                    ..Default::default()
+                })
+                .unwrap(),
+            );
+            let surface = client
+                .create_surface(
+                    video_surface(1, 1, &path, info.width, info.height),
+                    &RequestMetadata::default(),
+                )
+                .unwrap();
+            let node = place_full_window_surface(&mut client, &surface, 2, 0, 0, 40, 12).unwrap();
+            let configuration = video_track(&client, &surface, &info).unwrap();
+            let video = client
+                .create_track(configuration, &RequestMetadata::default())
+                .unwrap();
+            let channel = client.open_track_channel(&video).unwrap();
+            client
+                .activate_tracks(
+                    &surface,
+                    &[SlotBinding {
+                        slot: SLOT_VIDEO,
+                        track_id: video.id(),
+                        expected_channel_generation: video.channel_generation(),
+                        required_milestone: vivid_protocol::track::MILESTONE_CHANNEL_ACCEPTED,
+                    }],
+                    &RequestMetadata::default(),
+                )
+                .unwrap();
+            owners.push((client, video, channel, node));
+        }
+        assert_eq!(owners[0].1.id(), owners[1].1.id());
+        presenter.projection_snapshot(&[1, 2].into_iter().collect());
+        let peer_before = owners[1].0.query_track(&owners[1].1).unwrap();
+        presenter.projection_snapshot(&[2].into_iter().collect());
+        presenter.projection_snapshot(&[1, 2].into_iter().collect());
+        let first = owners[0]
+            .0
+            .query_track(&owners[0].1)
+            .unwrap()
+            .playback_hold
+            .unwrap()
+            .serial;
+        assert!(!needs_restart(&owners[0].0, &owners[0].1, Some(first)));
+        // No producer poll observes the intermediate hold. The next resume must
+        // still supersede the replacement belonging to the earlier serial.
+        presenter.projection_snapshot(&[2].into_iter().collect());
+        presenter.projection_snapshot(&[1, 2].into_iter().collect());
+        assert!(needs_restart(&owners[0].0, &owners[0].1, Some(first)));
+        assert!(pending(&owners[0].1, Some(first)));
+        let peer_after = owners[1].0.query_track(&owners[1].1).unwrap();
+        assert_eq!(peer_after.revision, peer_before.revision);
+        assert_eq!(
+            peer_after.channel_generation,
+            peer_before.channel_generation
+        );
+        assert!(peer_after.playback_hold.is_none());
+        let (client, _, _, node) = &mut owners[1];
+        set_node_visible(client, node, false).unwrap();
+        set_node_visible(client, node, true).unwrap();
+    }
 }

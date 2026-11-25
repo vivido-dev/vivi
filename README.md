@@ -34,6 +34,8 @@ and, when safe, one bounded authenticated anchor-v3 marker.
   raw 34-byte STREAMINFO payload.
 - Track activation waits for current-generation decoded output and applies video/audio slot changes
   atomically. EOS is ordered on each track channel and buffered playback completes afterward.
+- Repeated visibility changes supersede in-progress recovery by hold serial, so a new hide/resume
+  cannot be suppressed by an earlier replacement awaiting activation.
 - A local Vivi may fall back to CPAL when presenter audio is unsupported. Remote and vvmux sessions disable local fallback by default. `VIVID_AUDIO_FALLBACK=allow`
   explicitly selects local-device fallback; `deny` disables it even in a local session.
 
