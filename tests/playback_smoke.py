@@ -13,9 +13,15 @@ import time
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--instance", required=True)
+    parser.add_argument("--binary", default="vivido", help="Vivido automation client")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--instance")
+    target.add_argument("--socket", help="private socket of an isolated presenter fixture")
     parser.add_argument("--window", required=True)
     parser.add_argument("--cycles", type=int, default=50)
+    parser.add_argument("--transition-timeout", type=int, default=8, choices=range(1, 61), metavar="SECONDS")
+    parser.add_argument("--resume-during-advance", action="store_true",
+                        help="resume after a seek changes a track generation and before its target picture")
     parser.add_argument("--frame-us", type=int, default=40_000)
     parser.add_argument("--seek-targets", default="20,35", help="alternating seek positions in seconds")
     parser.add_argument("--paused-eof-pts-us", type=int, help="test a paused seek to the last picture, then back")
@@ -23,36 +29,84 @@ def main():
     targets = [int(value) for value in args.seek_targets.split(",")]
     if args.cycles < 1 or not targets:
         parser.error("positive cycles and at least one seek target are required")
-    base = ["vivido", "msg", "-t", args.instance]
+    base = [args.binary, "msg"] + (["--socket", args.socket] if args.socket else ["-t", args.instance])
 
     def command(*parts):
         return subprocess.check_output(
             base + list(parts) + ["--window-id", args.window], text=True, timeout=10
         )
 
+    last_tracks = []
+
     def tracks():
+        nonlocal last_tracks
         windows = json.loads(subprocess.check_output(base + ["list-windows"], text=True, timeout=10))["windows"]
         window = next(w for w in windows if str(w["window_id"]) == args.window)
         if window.get("occluded") or not window.get("visible", True):
             raise RuntimeError("test window is occluded or hidden; expose it before measuring physical presentation")
         values = json.loads(command("vivid", "tracks"))["tracks"]
+        last_tracks = [
+            (track["kind"], track["lifecycle"], track["media_epoch"], track["channel_generation"],
+             track.get("last_presented_pts_us"), (track.get("playback") or {}).get("clock_pts_us"),
+             (track.get("playback") or {}).get("paused")) for track in values
+        ]
         video = [t for t in values if t["kind"] == "video" and t["lifecycle"] == 1]
         audio = [t for t in values if t["kind"] == "audio" and t["lifecycle"] == 1]
         if not video or not audio:
             return None
         return max(video, key=lambda t: t["track_id"]), max(audio, key=lambda t: t["track_id"])
 
-    def wait_for(predicate, seconds=8):
+    def wait_for(predicate, phase="playback transition"):
+        seconds = args.transition_timeout
         deadline = time.monotonic() + seconds
         while True:
             state = tracks()
             if state is not None and predicate(*state):
                 return state
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"playback transition timed out: {state}")
+                raise RuntimeError(f"{phase} timed out after {seconds}s, tracks={last_tracks}")
             time.sleep(0.05)
 
     initial = wait_for(lambda v, a: a["playback"]["paused"] is not None)
+    if args.resume_during_advance:
+        if not initial[1]["playback"]["paused"]:
+            command("typing", " ")
+        old_video, old_audio = wait_for(lambda v, a: a["playback"]["paused"] is True)
+        video_gen = old_video["channel_generation"]
+        audio_gen = old_audio["channel_generation"]
+        target_us = targets[0] * 1_000_000
+        command("typing", f"g{targets[0]}")
+        command("key", "Enter")
+        deadline = time.monotonic() + args.transition_timeout
+        while time.monotonic() < deadline:
+            tracks()
+            changed = any((kind == "video" and generation > video_gen)
+                          or (kind == "audio" and generation > audio_gen)
+                          for kind, _, _, generation, _, _, _ in last_tracks)
+            shown = any(kind == "video" and generation > video_gen and pts is not None
+                        and pts >= target_us for kind, _, _, generation, pts, _, _ in last_tracks)
+            if shown:
+                raise RuntimeError("target picture arrived before the interruption")
+            if changed:
+                break
+            time.sleep(0.02)
+        else:
+            raise RuntimeError("seek never exposed a replacement generation")
+        edge = [(kind, epoch, generation, pts) for kind, _, epoch, generation, pts, _, _ in last_tracks]
+        command("typing", " ")
+        resumed_video, resumed_audio = wait_for(
+            lambda v, a: v["channel_generation"] > video_gen
+            and a["channel_generation"] > audio_gen and a["playback"]["paused"] is False
+            and (v["last_presented_pts_us"] or 0) > target_us + args.frame_us,
+            "resume during seek",
+        )
+        first = resumed_video["last_presented_pts_us"]
+        wait_for(lambda v, a: a["playback"]["paused"] is False and
+                 (v["last_presented_pts_us"] or 0) >= first + 500_000, "continued seek playback")
+        print(json.dumps({"resume_during_advance": "passed", "before": [video_gen, audio_gen], "edge": edge,
+                          "after": [resumed_video["channel_generation"], resumed_audio["channel_generation"]],
+                          "resumed_pts_us": first}), flush=True)
+        initial = tracks()
     if args.paused_eof_pts_us is not None:
         if not initial[1]["playback"]["paused"]:
             command("typing", " ")
@@ -91,7 +145,8 @@ def main():
                 and target * 1_000_000 <= v["last_presented_pts_us"]
                 <= target * 1_000_000 + args.frame_us
                 and a["playback"]["paused"] is True
-                and abs(a["playback"]["clock_pts_us"] - target * 1_000_000) < args.frame_us
+                and abs(a["playback"]["clock_pts_us"] - target * 1_000_000) < args.frame_us,
+                "paused seek to requested frame",
             )
             latency_ms = round((time.monotonic() - started) * 1000, 1)
             frame = video["last_presented_pts_us"]

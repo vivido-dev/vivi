@@ -671,13 +671,19 @@ fn linked_360p_starts_and_drains_with_the_compositors_64_mib_budget() {
     until(|| {
         display(&mut host);
         playing.check();
-        snapshot(&presenter, 1).tracks.iter().any(|track| {
-            track.kind == "video"
-                && track.inner_channel_generation > 1
-                && track.test_position.as_ref().is_some_and(|position| {
-                    !position.playing && position.presented_pts_us >= 500_000
-                })
-        })
+        let tracks = snapshot(&presenter, 1).tracks;
+        tracks.len() == 2
+            && tracks.iter().all(|track| {
+                track.inner_channel_generation > 1
+                    && track.test_position.as_ref().is_some_and(|p| {
+                        !p.playing
+                            && if track.kind == "audio" {
+                                p.clock_pts_us == Some(500_000)
+                            } else {
+                                p.presented_pts_us >= 500_000
+                            }
+                    })
+            })
     });
     assert!(playing.input.command_for_test(Command::TogglePause));
     playing.finish(Some(&mut host));

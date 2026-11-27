@@ -287,30 +287,13 @@ pub(super) fn replace(
         None
     };
     client.query_surface(surface)?;
-    let mut bindings = vec![SlotBinding {
-        slot: SLOT_VIDEO,
-        track_id: video.id(),
-        expected_channel_generation: video.channel_generation(),
-        required_milestone: vivid_protocol::track::MILESTONE_CHANNEL_ACCEPTED,
-    }];
-    if let Some(audio) = retained {
-        bindings.push(SlotBinding {
-            slot: SLOT_AUDIO,
-            track_id: audio.track.id(),
-            expected_channel_generation: audio.track.channel_generation(),
-            required_milestone: vivid_protocol::track::MILESTONE_CHANNEL_ACCEPTED,
-        });
-    }
-    client.activate_tracks(surface, &bindings, &RequestMetadata::default())?;
-    client.query_track(video)?;
-    crate::client::play(
+    prime_linked_seek(
         client,
+        surface,
         video,
+        retained.as_ref().map(|audio| &audio.track),
         target_pts,
-        AUDIO_PREBUFFER_US,
-        MAXIMUM_LATENCY_US,
     )?;
-    client.pause(video)?;
     *channel = next_video;
     demuxer.seek_to_us(target_pts)?;
     let _ = recovery.take();

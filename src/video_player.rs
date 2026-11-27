@@ -685,7 +685,7 @@ pub fn play_in(
     let mut hold_serial = 0;
     let mut resume_serial = 0;
     let mut seek_target_primed = false;
-    let mut native_primed = false;
+    let mut group_primed = false;
     // Only suppress recovery belonging to this replacement. A later hide/show
     // can arrive before we observe the previous hold being cleared.
     let mut replacing = None;
@@ -716,7 +716,7 @@ pub fn play_in(
             let skipping = forward_seek.is_some();
             if let Some(target_pts) = forward_seek.take().or_else(|| resume_seek.take()) {
                 let from = recovery_delivery_target.unwrap_or(target_pts);
-                (presenter_audio, seek_target_primed, native_primed) = seek_video_generation(
+                (presenter_audio, seek_target_primed, group_primed) = seek_video_generation(
                     client,
                     SeekTransition {
                         path,
@@ -733,10 +733,10 @@ pub fn play_in(
                         local_audio: &mut local_audio,
                     },
                 )?;
-                if native_primed {
+                if group_primed {
                     replacing = video_track.playback_hold().map(|hold| hold.serial);
                 }
-                if native_primed
+                if group_primed
                     && client.supports(vivid_protocol::registry::AUDIO_GAIN)
                     && let Some(audio) = presenter_audio.as_ref()
                 {
@@ -984,7 +984,7 @@ pub fn play_in(
                         let target = clamp_video_seek(target, timeline_origin_us, info.last_pts_us);
                         let target_pts = timeline_origin_us
                             .saturating_add(i64::try_from(target).unwrap_or(i64::MAX));
-                        (presenter_audio, seek_target_primed, native_primed) =
+                        (presenter_audio, seek_target_primed, group_primed) =
                             seek_video_generation(
                                 client,
                                 SeekTransition {
@@ -1002,10 +1002,10 @@ pub fn play_in(
                                     local_audio: &mut local_audio,
                                 },
                             )?;
-                        if native_primed {
+                        if group_primed {
                             replacing = video_track.playback_hold().map(|hold| hold.serial);
                         }
-                        if native_primed
+                        if group_primed
                             && client.supports(vivid_protocol::registry::AUDIO_GAIN)
                             && let Some(audio) = presenter_audio.as_ref()
                         {
@@ -1293,7 +1293,7 @@ pub fn play_in(
                             &mut local_audio,
                             play_start_override
                                 .unwrap_or_else(|| first_pts.unwrap_or(packet.pts_us)),
-                        native_primed && timeline.is_paused(),
+                        group_primed && timeline.is_paused(),
 )?;
                         started = true;
                         recovery_delivery_target = Some(play_start_override.unwrap_or_else(|| first_pts.unwrap_or(timeline_origin_us)));
@@ -1443,7 +1443,7 @@ pub fn play_in(
                         &mut presenter_audio,
                         &mut local_audio,
                         play_start_override.unwrap_or_else(|| first_pts.unwrap_or(packet.pts_us)),
-                        native_primed && timeline.is_paused(),
+                        group_primed && timeline.is_paused(),
                     )?;
                     started = true;
                     recovery_delivery_target = Some(
@@ -1536,7 +1536,7 @@ pub fn play_in(
                     &mut presenter_audio,
                     &mut local_audio,
                     play_start_override.unwrap_or_else(|| first_pts.unwrap_or(0)),
-                    native_primed && timeline.is_paused(),
+                    group_primed && timeline.is_paused(),
                 )?;
                 started = true;
                 recovery_delivery_target = Some(
@@ -1721,7 +1721,7 @@ pub fn play_in(
                     let target = clamp_video_seek(target, timeline_origin_us, info.last_pts_us);
                     let target_pts = timeline_origin_us
                         .saturating_add(i64::try_from(target).unwrap_or(i64::MAX));
-                    (presenter_audio, seek_target_primed, native_primed) = seek_video_generation(
+                    (presenter_audio, seek_target_primed, group_primed) = seek_video_generation(
                         client,
                         SeekTransition {
                             path,
@@ -1738,10 +1738,10 @@ pub fn play_in(
                             local_audio: &mut local_audio,
                         },
                     )?;
-                    if native_primed {
+                    if group_primed {
                         replacing = video_track.playback_hold().map(|hold| hold.serial);
                     }
-                    if native_primed
+                    if group_primed
                         && client.supports(vivid_protocol::registry::AUDIO_GAIN)
                         && let Some(audio) = presenter_audio.as_ref()
                     {
@@ -1872,7 +1872,7 @@ pub fn play_in(
                     let target = clamp_video_seek(target, timeline_origin_us, info.last_pts_us);
                     let target_pts = timeline_origin_us
                         .saturating_add(i64::try_from(target).unwrap_or(i64::MAX));
-                    (presenter_audio, seek_target_primed, native_primed) = seek_video_generation(
+                    (presenter_audio, seek_target_primed, group_primed) = seek_video_generation(
                         client,
                         SeekTransition {
                             path,
@@ -1894,10 +1894,10 @@ pub fn play_in(
                             local_audio: &mut local_audio,
                         },
                     )?;
-                    if native_primed {
+                    if group_primed {
                         replacing = video_track.playback_hold().map(|hold| hold.serial);
                     }
-                    if native_primed
+                    if group_primed
                         && client.supports(vivid_protocol::registry::AUDIO_GAIN)
                         && let Some(audio) = presenter_audio.as_ref()
                     {
@@ -2473,22 +2473,50 @@ fn seek_video_generation(
     )?;
     demuxer.seek_to_us(target_pts)?;
     let _ = recovery.take();
-    let audio = advanced.and_then(|audio| {
-        open_presenter_audio_after_seek(client, path, recovery, audio, target_pts, *epoch)
+    // Keep both replacement lanes empty until the seek target is frozen. An acknowledged PLAY
+    // followed by PAUSE after prebuffering can consume a full control round trip of new audio.
+    let next_audio = advanced.and_then(|audio| {
+        match open_advanced_presenter_audio_channel(client, &audio.track, *epoch) {
+            Ok(channel) => Some((audio, channel)),
+            Err(error) => {
+                client.verbose(format_args!(
+                    "presenter audio track {} could not open after seek ({error}); continuing with video",
+                    audio.track.id()
+                ));
+                let _ = client.destroy_track(&audio.track, &RequestMetadata::default());
+                None
+            }
+        }
     });
-    // Startup may not yet have activated the surface. Publish its exact PLAY during activation.
     let target_primed = client
         .query_surface(surface)?
         .active_slots
         .iter()
         .any(|(slot, value)| *slot == SLOT_VIDEO && value.as_u64() == Some(video.id()));
+    let group_primed = target_primed && next_audio.is_some();
     if target_primed {
-        prime_video_seek(client, video, target_pts)?;
+        if let Some((audio, _)) = &next_audio {
+            prime_linked_seek(client, surface, video, Some(&audio.track), target_pts)?;
+        } else {
+            prime_video_seek(client, video, target_pts)?;
+        }
     }
+    let audio = next_audio.map(|(audio, channel)| {
+        spawn_presenter_audio(
+            audio.track,
+            channel,
+            audio.packet_ids,
+            path,
+            recovery,
+            Some(target_pts),
+            *epoch,
+            audio.records_per_second,
+        )
+    });
     if restart_local && crate::client::local_audio_allowed() {
         *local_audio = Some(audio_player::prepare_video(path, Some(target_pts))?);
     }
-    Ok((audio, target_primed, false))
+    Ok((audio, target_primed, group_primed))
 }
 
 fn advance_presenter_audio_for_seek(
@@ -2563,37 +2591,6 @@ fn advance_drained_presenter_audio_for_seek(
         Err(error) => {
             client.verbose(format_args!(
                 "presenter audio track {} could not advance for seek ({error}); continuing with video",
-                audio.track.id()
-            ));
-            let _ = client.destroy_track(&audio.track, &RequestMetadata::default());
-            None
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn open_presenter_audio_after_seek(
-    client: &mut VividClient,
-    path: &Path,
-    recovery: Arc<AudioRecoveryTarget>,
-    audio: AdvancedPresenterAudio,
-    start_pts_us: i64,
-    epoch: u32,
-) -> Option<PresenterAudio> {
-    match open_advanced_presenter_audio_channel(client, &audio.track, epoch) {
-        Ok(channel) => Some(spawn_presenter_audio(
-            audio.track,
-            channel,
-            audio.packet_ids,
-            path,
-            recovery,
-            Some(start_pts_us),
-            epoch,
-            audio.records_per_second,
-        )),
-        Err(error) => {
-            client.verbose(format_args!(
-                "presenter audio track {} could not open after seek ({error}); continuing with video",
                 audio.track.id()
             ));
             let _ = client.destroy_track(&audio.track, &RequestMetadata::default());
@@ -2991,6 +2988,41 @@ fn video_output_ready(
     }
 }
 
+/// Bind fresh, empty lanes before sending either producer any replacement data. The nonzero
+/// startup reserve keeps the callback at the requested PTS throughout the PLAY–PAUSE handshake.
+fn prime_linked_seek(
+    client: &mut VividClient,
+    surface: &vivid_sdk::Surface,
+    video: &Track,
+    audio: Option<&Track>,
+    target_pts: i64,
+) -> io::Result<()> {
+    let mut bindings = vec![SlotBinding {
+        slot: SLOT_VIDEO,
+        track_id: video.id(),
+        expected_channel_generation: video.channel_generation(),
+        required_milestone: vivid_protocol::track::MILESTONE_CHANNEL_ACCEPTED,
+    }];
+    if let Some(audio) = audio {
+        bindings.push(SlotBinding {
+            slot: SLOT_AUDIO,
+            track_id: audio.id(),
+            expected_channel_generation: audio.channel_generation(),
+            required_milestone: vivid_protocol::track::MILESTONE_CHANNEL_ACCEPTED,
+        });
+    }
+    client.activate_tracks(surface, &bindings, &RequestMetadata::default())?;
+    client.query_track(video)?;
+    crate::client::play(
+        client,
+        video,
+        target_pts,
+        AUDIO_PREBUFFER_US,
+        MAXIMUM_LATENCY_US,
+    )?;
+    client.pause(video)
+}
+
 /// Publish the exact seek target to the presenter before decoder pre-roll, without starting time.
 ///
 /// PLAY is the only way to say where a flushed timed track resumes, and the presenter needs that
@@ -3193,7 +3225,7 @@ fn video_start_ready(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Keeps native paused priming scoped to startup"
+    reason = "Keeps paused group priming scoped to startup"
 )]
 fn start_video_playback(
     config: &Config,
