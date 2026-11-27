@@ -145,6 +145,19 @@ epoch. A second seek exercises the resulting unequal lane generations. If both o
 video can continue without the audio lane, while failure of the primary video lane retires
 the affected producer.
 
+On macOS, `--resource-check` alternates failed bulk and realtime connections across repeated
+paused seeks in one producer. It samples the native file descriptors, sockets and named workers
+of Vivi and the private presenter's connection handlers after linked playback resumes. The peer
+must keep its original bindings. This exposed a Vivido video reader waiting for an old picture
+against the replacement channel's clock. Vivido now checks the generation during both scene
+and linked-audio waits. Vivi names its audio sender so the sampler can count it independently.
+
+Vivi sizes its video byte window for the inspected catch-up bitrate over the declared latency
+horizon and reserves the linked audio allowance. On the seven-second-GOP H.264/AAC fixture at
+400 ms RTT, the presenter granted 46,735 video bytes per window, up from 26,728, with the same
+50-record limit. All six alternating bulk and realtime recoveries met the eight-second deadline.
+After realtime loss, each backward seek held the exact 20-second picture and audio clock.
+
 Native demux failures inside a seek, the full partial-write and remote reconnect matrix, and
 FFmpeg 5/6/7 plus native Windows playback still need qualification. One dedicated Vivido
 regression instance stalled during application shutdown

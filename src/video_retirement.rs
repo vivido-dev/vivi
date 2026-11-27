@@ -300,18 +300,22 @@ pub(super) fn replace(
     *channel = next_video;
     demuxer.seek_to_us(target_pts)?;
     let _ = recovery.take();
-    let audio = retained.as_ref().zip(next_audio).map(|(audio, channel)| {
-        spawn_presenter_audio(
-            audio.track.clone(),
-            channel,
-            audio.packet_ids.clone(),
-            path,
-            recovery,
-            Some(target_pts),
-            audio.epoch,
-            audio.rate,
-        )
-    });
+    let audio = retained
+        .as_ref()
+        .zip(next_audio)
+        .map(|(audio, channel)| {
+            spawn_presenter_audio(
+                audio.track.clone(),
+                channel,
+                audio.packet_ids.clone(),
+                path,
+                recovery,
+                Some(target_pts),
+                audio.epoch,
+                audio.rate,
+            )
+        })
+        .transpose()?;
     // An ordinary timeline advance preserves track gain. Only retirement can recreate the
     // audio track, which starts at unity and needs the user's gain restored.
     if audio_retired

@@ -32,6 +32,8 @@ def main():
     parser.add_argument("--resume-during-advance", action="store_true",
                         help="resume after a seek changes a track generation and before its target picture")
     parser.add_argument("--trace-control", action="store_true")
+    parser.add_argument("--resource-dir", type=Path, help="private relay directory with the macOS resource sampler")
+    parser.add_argument("--presenter-pid", type=int, help="private headless presenter started by the fixture")
     parser.add_argument("--seek-gate-dir", type=Path, help="private directory of the one-shot seek relay")
     parser.add_argument("--disconnect-seek", help="selected disconnect phase of the isolated relay")
     parser.add_argument("--disconnect-retry", action="store_true")
@@ -40,7 +42,9 @@ def main():
     parser.add_argument("--seek-targets", default="20,35", help="alternating seek positions in seconds")
     parser.add_argument("--paused-eof-pts-us", type=int, help="test a paused seek to the last picture, then back")
     args = parser.parse_args()
-    if args.peer_window and not args.seek_gate_dir:
+    if args.resource_dir and not (args.presenter_pid and args.peer_window and args.cycles >= 2):
+        parser.error("resource checks require the peer and at least two cycles")
+    if args.peer_window and not (args.seek_gate_dir or args.resource_dir):
         parser.error("--peer-window requires a held seek")
     if args.disconnect_seek and not (args.seek_gate_dir and args.peer_window):
         parser.error("a disconnect trial requires its private relay and peer window")
@@ -173,6 +177,97 @@ def main():
         return result
 
     initial = wait_for(lambda v, a: a["playback"]["paused"] is not None)
+    if args.resource_dir:
+        producer_pid = int((args.resource_dir / "producer.pid").read_text())
+
+        def sample(pid):
+            reading = subprocess.run([args.resource_dir / "sample", str(pid)], capture_output=True,
+                                     text=True, timeout=2, check=False)
+            return json.loads(reading.stdout) if reading.returncode == 0 else None
+
+        def settled_resources(baseline):
+            deadline = time.monotonic() + 3
+            previous = None
+            consecutive = 0
+            while time.monotonic() < deadline:
+                producer = sample(producer_pid)
+                presenter = sample(args.presenter_pid)
+                # The GPU and window event loop own other presenter threads independently.
+                if presenter:
+                    presenter = {k: presenter[k] for k in ("connections", "fds", "sockets")}
+                counts = {"producer": producer, "presenter": presenter}
+                if (producer and producer["writers"] == producer["audio_workers"] == 1 and producer["readers"] == 2
+                    and presenter and presenter["connections"] == 6 and (baseline is None or counts == baseline)):
+                    consecutive = consecutive + 1 if previous == counts else 1
+                    if consecutive == 3:
+                        return counts
+                else:
+                    consecutive = 0
+                previous = counts
+                time.sleep(0.1)
+            raise RuntimeError(f"playback resources failed to settle: {counts=}, {baseline=}")
+
+        def resumed_from(video, audio):
+            return wait_for(lambda v, a: binding(v) == binding(video) and binding(a) == binding(audio)
+                            and a["playback"]["paused"] is False
+                            and (a["playback"]["clock_pts_us"] or 0) >= audio["playback"]["clock_pts_us"] + 500_000
+                            and (v["last_presented_pts_us"] or 0) >= video["last_presented_pts_us"] + 500_000
+                            and v["last_presentation_id"] > video["last_presentation_id"], "recovered playback")
+
+        peer = peer_sample()
+        peer_bindings = peer["bindings"]
+        for track, other in zip(initial, peer_bindings):
+            assert track_identity(track)[:2] != other[:2], "expected independent playback owners"
+            assert track_identity(track)[2:] == other[2:5], "owners must reuse the local track IDs"
+        baseline = None
+        # Warm both media lanes with an ordinary seek before establishing the fixed baseline.
+        for cycle in range(args.cycles + 1):
+            command("typing", " ")
+            old = wait_for(lambda v, a: a["playback"]["paused"] is True)
+            lane = None if cycle == 0 else ("BULK" if cycle % 2 else "REALTIME")
+            if lane:
+                (args.resource_dir / f"drop-{lane}").touch(exist_ok=False)
+            target = targets[cycle % len(targets)]
+            started = time.monotonic()
+            timings = {"seek_start_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC)} if args.trace_control else {}
+            video, audio = paused_seek(target, *old, started)
+            if args.trace_control:
+                timings["seek_end_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            seek_ms = round((time.monotonic() - started) * 1000, 1)
+            for prior, current, endpoint in zip(old, (video, audio), ("BULK", "REALTIME")):
+                assert track_identity(prior) == track_identity(current), "seek replaced the track"
+                assert current["media_epoch"] == prior["media_epoch"] + 1
+                assert current["channel_generation"] == prior["channel_generation"] + 1 + (lane == endpoint)
+            if args.trace_control:
+                events = json.loads(command("vivid", "trace", "--category", "lifecycle", "--tail", "--limit", "128"))["events"]
+                for track in (video, audio):
+                    owner = {key: track[key] for key in ("session_id", "context_id", "surface_id", "track_id")}
+                    opened, = (event["data"] for event in events
+                               if event["event"] == "track_channel_accepted" and event["track"] == owner
+                               and event["data"]["channel_generation"] == track["channel_generation"])
+                    timings[track["kind"] + "_initial_credit"] = [
+                        opened["maximum_body_bytes"], opened["maximum_media_records"],
+                    ]
+            # Give reordered output time to arrive while the same target remains paused.
+            time.sleep(0.2)
+            frozen_video, frozen_audio = current_pair("while holding the recovered target")
+            assert binding(frozen_video) == binding(video) and binding(frozen_audio) == binding(audio)
+            assert frozen_video["last_presented_pts_us"] == video["last_presented_pts_us"]
+            assert frozen_audio["playback"]["paused"] is True
+            assert frozen_audio["playback"]["clock_pts_us"] == audio["playback"]["clock_pts_us"]
+            command("typing", " ")
+            playing = resumed_from(video, audio)
+            counts = settled_resources(baseline)
+            if baseline is None:
+                baseline = counts
+            peer = peer_second(peer)
+            assert peer["bindings"] == peer_bindings
+            print(json.dumps({"cycle": cycle, "dropped": lane, "target_s": target, "seek_ms": seek_ms,
+                              "bindings": [binding(t) for t in playing], **counts, **timings,
+                              "paused_video_us": video["last_presented_pts_us"], "paused_audio_us": audio["playback"]["clock_pts_us"],
+                              "video_us": playing[0]["last_presented_pts_us"], "audio_us": playing[1]["playback"]["clock_pts_us"],
+                              "peer": peer}), flush=True)
+        return
     if args.resume_during_advance or args.seek_gate_dir:
         if not initial[1]["playback"]["paused"]:
             command("typing", " ")

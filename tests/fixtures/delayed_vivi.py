@@ -186,6 +186,13 @@ async def run(args):
         peer = None
         pumps = []
         try:
+            if args.resource_check and name in ("BULK", "REALTIME"):
+                marker = args.report.parent / f"drop-{name}"
+                if marker.exists():
+                    marker.unlink()
+                    drops = counters.setdefault("resource_drops", {})
+                    drops[name] = drops.get(name, 0) + 1
+                    return
             retry = args.disconnect_retry and name == gate.kind and gate.result.get("disconnections") == 1
             selected = retry or (gate and gate.matches(name))
             if selected and not args.after_accept and (retry or await gate.hold()):
@@ -211,7 +218,15 @@ async def run(args):
                 pump.result()
             if draining:
                 drain_seconds = 1 + 2 * args.rtt_ms / 1000 + QUEUE * CHUNK / BYTES_PER_SECOND
-                await asyncio.wait_for(asyncio.gather(*draining), drain_seconds)
+                finished, overdue = await asyncio.wait(draining, timeout=drain_seconds)
+                if overdue:
+                    if args.resource_check:
+                        key = name + ("-to-presenter" if pumps[0] in overdue else "-to-producer")
+                        stalls = counters.setdefault("drain_timeouts", {})
+                        stalls[key] = stalls.get(key, 0) + 1
+                    raise TimeoutError
+                for pump in finished:
+                    pump.result()
         except InjectedDisconnect:
             gate.result["disconnections"] = gate.result.get("disconnections", 0) + 1
         except TimeoutError:
@@ -249,7 +264,7 @@ async def run(args):
     process = None
     with tempfile.TemporaryDirectory(prefix="vivi-delay-", dir="/tmp") as temp:
         try:
-            lane_gate = gate and gate.kind in CLASSES
+            lane_gate = args.resource_check or (gate and gate.kind in CLASSES)
             endpoints = {name: environment.get(f"VIVID_ENDPOINT_{name}") for name in CLASSES}
             if lane_gate:
                 # Mirror SDK discovery before assigning separate local listeners. Some
@@ -278,6 +293,8 @@ async def run(args):
             process = await asyncio.create_subprocess_exec(
                 args.vivi, *(["--verbose"] if args.trace_control else []), "--fullscreen", args.media, env=environment, stderr=asyncio.subprocess.PIPE,
             )
+            if args.resource_check:
+                (args.report.parent / "producer.pid").write_text(str(process.pid))
             error_task = asyncio.create_task(errors(process.stderr))
             loop = asyncio.get_running_loop()
             loop.add_signal_handler(signal.SIGTERM, process.terminate)
@@ -315,6 +332,7 @@ if __name__ == "__main__":
     cli.add_argument("--hold-seek", choices=SEEK_PHASES)
     cli.add_argument("--disconnect", action="store_true")
     cli.add_argument("--disconnect-retry", action="store_true")
+    cli.add_argument("--resource-check", action="store_true")
     cli.add_argument("--after-accept", action="store_true")
     cli.add_argument("--rtt-ms", type=int, required=True, choices=(0, 50, 150, 400))
     cli.add_argument("--vivi", type=Path, required=True)

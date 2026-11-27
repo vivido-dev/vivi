@@ -554,7 +554,8 @@ fn replacement_advances_each_members_own_media_epoch() {
         None,
         42,
         info.audio.as_ref().unwrap().maximum_records_per_second,
-    );
+    )
+    .unwrap();
     let mut retained = Some(retirement::AudioIdentity::capture(&audio));
     let mut demuxer = VideoDemuxer::open(&path).unwrap();
     demuxer.skip_audio();

@@ -42,8 +42,12 @@ def measure(args, rtt):
             *(["--hold-seek", phase] if phase else []),
             *(["--disconnect"] if args.disconnect_seek else []),
             *(["--disconnect-retry"] if args.disconnect_retry else []),
+            *(["--resource-check"] if args.resource_check else []),
             *(["--after-accept"] if args.after_accept else []),
         ]
+        if args.resource_check:
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            scripts / "fixtures/macos_playback_resources.c", "-o", root / "sample"], check=True)
         with startup.open("w") as out:
             host = subprocess.Popen(
                 [args.vivido, "--headless", "--foreground", "--session", f"vivi-rtt-{rtt}",
@@ -78,8 +82,9 @@ def measure(args, rtt):
             if window is None:
                 raise RuntimeError("private producer window did not stay open")
             peer = None
-            if args.seek_peer or args.disconnect_seek:
-                peer = msg("create-window", "--no-activate", "-e", args.vivi, "--fullscreen", args.media).strip()
+            if args.seek_peer or args.disconnect_seek or args.resource_check:
+                peer = msg("create-window", "--no-activate", "-e", args.vivi, "--fullscreen",
+                           args.peer_media or args.media).strip()
             while time.monotonic() < deadline and host.poll() is None:
                 targets = [window, peer] if peer else [window]
                 if all(linked(json.loads(msg("vivid", "tracks", "--window-id", w))["tracks"]) for w in targets):
@@ -93,6 +98,7 @@ def measure(args, rtt):
                  "--socket", socket, "--window", window, "--cycles", str(args.cycles),
                  "--frame-us", "41667", "--transition-timeout", str(args.transition_timeout),
                  *(["--resume-during-advance"] if args.resume_during_advance else []),
+                 *(["--resource-dir", root, "--presenter-pid", str(host.pid)] if args.resource_check else []),
                  *(["--seek-gate-dir", root] if phase else []),
                  *(["--disconnect-seek", phase] if args.disconnect_seek else []),
                  *(["--disconnect-retry"] if args.disconnect_retry else []),
@@ -165,6 +171,10 @@ def measure(args, rtt):
                     result.update(passed=False, error="relay refused a connection or producer exit status was unexpected")
                 if phase and result.get("passed") and "held_ms" not in transport["seek_gate"]:
                     result.update(passed=False, error="seek request did not observe a gate release")
+                if result.get("passed") and args.resource_check:
+                    expected = {"BULK": (args.cycles + 1) // 2, "REALTIME": args.cycles // 2}
+                    if transport.get("resource_drops") != expected or transport["half_close_timeouts"]:
+                        result.update(passed=False, error="resource trial disconnect counts or relay drain failed")
                 if result.get("passed") and args.disconnect_seek:
                     gate = transport["seek_gate"]
                     expected = 1 + args.disconnect_retry
@@ -190,8 +200,12 @@ if __name__ == "__main__":
                        help="hold this outgoing request until the smoke test sends Resume")
     phase.add_argument("--disconnect-seek", choices=SEEK_PHASES,
                        help="disconnect at this seek phase and check isolation against a second producer")
+    phase.add_argument("--resource-check", action="store_true",
+                       help="on macOS, count live workers and descriptors after alternating media lane losses")
     cli.add_argument("--disconnect-retry", action="store_true", help="also disconnect the replacement lane's retry")
     cli.add_argument("--after-accept", action="store_true", help="disconnect after the presenter accepts the new lane")
+    cli.add_argument("--peer-media", type=lambda value: Path(value).resolve(),
+                     help="longer clip for the unaffected owner in repeated seek trials")
     cli.add_argument("--seek-peer", action="store_true",
                      help="require a second Vivi in the same presenter to keep playing during the hold")
     cli.add_argument("--trace-control", action="store_true")
@@ -199,6 +213,11 @@ if __name__ == "__main__":
     arguments = cli.parse_args()
     if not 1 <= arguments.cycles <= 50:
         cli.error("cycles must be between 1 and 50")
+    if arguments.resource_check and (sys.platform != "darwin" or arguments.cycles < 2
+                                     or arguments.paused_eof_pts_us is not None or arguments.resume_during_advance):
+        cli.error("--resource-check requires macOS and at least two dedicated seek cycles")
+    if arguments.peer_media and not (arguments.resource_check or arguments.seek_peer or arguments.disconnect_seek):
+        cli.error("--peer-media requires a two-owner trial")
     if arguments.seek_peer and not (arguments.hold_seek or arguments.disconnect_seek):
         cli.error("--seek-peer requires a held seek")
     if arguments.disconnect_seek and (arguments.paused_eof_pts_us is not None or arguments.resume_during_advance):

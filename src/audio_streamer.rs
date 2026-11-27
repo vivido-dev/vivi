@@ -991,6 +991,10 @@ fn audio_surface(
     }
 }
 
+pub(crate) fn audio_window_bytes(maximum_record_body: u32) -> u64 {
+    u64::from(maximum_record_body) * 8
+}
+
 pub(crate) fn audio_track(
     client: &vivid_sdk::Session,
     surface: &vivid_sdk::Surface,
@@ -998,9 +1002,7 @@ pub(crate) fn audio_track(
 ) -> io::Result<TrackConfiguration> {
     let maximum_record_body = vivid_protocol::media::audio_body_len(info.max_access_unit_bytes)
         .map_err(io::Error::other)?;
-    let maximum_inflight_body_bytes = u64::from(maximum_record_body)
-        .saturating_mul(8)
-        .max(u64::from(maximum_record_body));
+    let maximum_inflight_body_bytes = audio_window_bytes(maximum_record_body);
     let (maximum_records_per_second, maximum_encoded_bits_per_second) = catchup_delivery_rates(
         client,
         info.maximum_records_per_second.max(1),

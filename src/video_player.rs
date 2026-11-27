@@ -2310,7 +2310,7 @@ fn create_presenter_audio(
             return Ok(None);
         }
     };
-    Ok(Some(spawn_presenter_audio(
+    spawn_presenter_audio(
         track,
         channel,
         Arc::new(AtomicU64::new(0)),
@@ -2319,7 +2319,8 @@ fn create_presenter_audio(
         start_pts_us,
         1,
         info.maximum_records_per_second,
-    )))
+    )
+    .map(Some)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2332,7 +2333,7 @@ fn spawn_presenter_audio(
     start_pts_us: Option<i64>,
     epoch: u32,
     records_per_second: u64,
-) -> PresenterAudio {
+) -> io::Result<PresenterAudio> {
     let progress = Arc::new(AudioProgress::default());
     let stop = Arc::new(AtomicBool::new(false));
     let pause = Arc::new(AudioPause::default());
@@ -2342,42 +2343,44 @@ fn spawn_presenter_audio(
     let worker_stop = stop.clone();
     let worker_pause = pause.clone();
     let path = path.to_path_buf();
-    let worker = thread::spawn(move || {
-        let result = stream_audio(
-            &path,
-            &worker_channel,
-            AudioStreamState {
-                packet_ids: &worker_packet_ids,
-                stop: &worker_stop,
-                pause: &worker_pause,
-                progress: &worker_progress,
-                recovery: &recovery,
-            },
-            start_pts_us,
-            epoch,
-            records_per_second,
-        );
-        worker_progress.finish(result.is_err());
-        match result {
-            Ok(packet_id) => AudioOutcome {
-                channel: worker_channel,
-                packet_id,
-                error: None,
-            },
-            Err(error) => AudioOutcome {
-                channel: worker_channel,
-                packet_id: worker_packet_ids.load(Ordering::Relaxed),
-                error: Some(error),
-            },
-        }
-    });
+    let worker = thread::Builder::new()
+        .name("vivi-audio".into())
+        .spawn(move || {
+            let result = stream_audio(
+                &path,
+                &worker_channel,
+                AudioStreamState {
+                    packet_ids: &worker_packet_ids,
+                    stop: &worker_stop,
+                    pause: &worker_pause,
+                    progress: &worker_progress,
+                    recovery: &recovery,
+                },
+                start_pts_us,
+                epoch,
+                records_per_second,
+            );
+            worker_progress.finish(result.is_err());
+            match result {
+                Ok(packet_id) => AudioOutcome {
+                    channel: worker_channel,
+                    packet_id,
+                    error: None,
+                },
+                Err(error) => AudioOutcome {
+                    channel: worker_channel,
+                    packet_id: worker_packet_ids.load(Ordering::Relaxed),
+                    error: Some(error),
+                },
+            }
+        })?;
     let worker = AudioWorker {
         thread: Some(worker),
         stop: stop.clone(),
         pause: pause.clone(),
         channel: channel.clone(),
     };
-    PresenterAudio {
+    Ok(PresenterAudio {
         track,
         channel,
         packet_ids,
@@ -2386,7 +2389,7 @@ fn spawn_presenter_audio(
         progress,
         records_per_second,
         worker,
-    }
+    })
 }
 
 enum SeekAudio {
@@ -2563,18 +2566,20 @@ fn seek_video_generation(
     } else {
         SeekActivation::Unbound
     };
-    let audio = next_audio.map(|(audio, channel)| {
-        spawn_presenter_audio(
-            audio.track,
-            channel,
-            audio.packet_ids,
-            path,
-            recovery,
-            Some(target_pts),
-            *epoch,
-            audio.records_per_second,
-        )
-    });
+    let audio = next_audio
+        .map(|(audio, channel)| {
+            spawn_presenter_audio(
+                audio.track,
+                channel,
+                audio.packet_ids,
+                path,
+                recovery,
+                Some(target_pts),
+                *epoch,
+                audio.records_per_second,
+            )
+        })
+        .transpose()?;
     if restart_local && crate::client::local_audio_allowed() {
         *local_audio = Some(audio_player::prepare_video(path, Some(target_pts))?);
     }
@@ -3667,6 +3672,17 @@ fn video_surface(
     }
 }
 
+/// Size the timed video window for one maximum record plus the declared latency horizon.
+fn video_window_bytes(record_bytes: u32, bits_per_second: u64, available_bytes: u64) -> u64 {
+    let record = u64::from(record_bytes);
+    let horizon =
+        (u128::from(bits_per_second) * u128::from(MAXIMUM_LATENCY_US)).div_ceil(8_000_000);
+    let desired = record.saturating_add(u64::try_from(horizon).unwrap_or(u64::MAX));
+    // Preserve the existing eight-record allowance on small claims. Additional pre-roll credit
+    // must fit beside the linked audio reservation, including its maximum-sized packets.
+    desired.max(record * 8).min(available_bytes).max(record)
+}
+
 fn video_track(
     client: &VividClient,
     surface: &vivid_sdk::Surface,
@@ -3682,6 +3698,15 @@ fn video_track(
         info.maximum_records_per_second.max(1),
         info.maximum_encoded_bits_per_second.max(1),
     );
+    let audio_window = info.audio.as_ref().map_or(Ok(0), |audio| {
+        media::audio_body_len(audio.max_access_unit_bytes)
+            .map(crate::audio_streamer::audio_window_bytes)
+            .map_err(io::Error::other)
+    })?;
+    let inflight = client
+        .info()
+        .resource_contract
+        .get(vivid_protocol::resource::Resource::InflightMediaBytes);
     Ok(TrackConfiguration {
         direction: Default::default(),
         context_id: surface.context_id(),
@@ -3694,7 +3719,11 @@ fn video_track(
         maximum_rate_millihertz: info.maximum_rate_millihertz.max(1),
         maximum_encoded_bits_per_second,
         maximum_records_per_second,
-        maximum_inflight_body_bytes: u64::from(maximum_record_body).saturating_mul(8),
+        maximum_inflight_body_bytes: video_window_bytes(
+            maximum_record_body,
+            maximum_encoded_bits_per_second,
+            inflight.saturating_sub(audio_window),
+        ),
         kind: KindConfiguration::Video(VideoConfiguration {
             codec: info.codec.clone(),
             packetization: info.packetization.clone(),
@@ -3967,6 +3996,16 @@ mod tests {
                 "primed seek references must not issue per-packet readiness queries"
             );
         }
+    }
+
+    #[test]
+    fn video_window_allows_catch_up_without_spending_linked_audio_credit() {
+        assert_eq!(video_window_bytes(1024, 1_048_576, 65_536), 33_792);
+        assert_eq!(video_window_bytes(1024, 1_048_576, 16_384), 16_384);
+        assert_eq!(video_window_bytes(1024, 1, 65_536), 8192);
+        assert_eq!(video_window_bytes(1024, 1, 2048), 2048);
+        assert_eq!(video_window_bytes(1024, 1, 0), 1024);
+        assert_eq!(video_window_bytes(1024, u64::MAX, 16_384), 16_384);
     }
 
     #[test]
