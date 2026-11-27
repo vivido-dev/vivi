@@ -4,17 +4,22 @@ import argparse
 import asyncio
 import json
 import os
-from pathlib import Path
 import re
 import signal
 import tempfile
 import time
-
+from pathlib import Path
 
 CHUNK = 4096
 QUEUE = 32
 BYTES_PER_SECOND = 4 * 1024 * 1024
 CLASSES = ("CONTROL", "INTERACTIVE", "REALTIME", "BULK")
+# Control-record types or dedicated endpoint names, in a paused linked seek.
+SEEK_PHASES = {
+    "advance-audio": (0x0128, 1), "advance-video": (0x0128, 2),
+    "flush-video": (0x0303, 1), "flush-audio": (0x0303, 2),
+    "open-video": ("BULK", 1), "open-audio": ("REALTIME", 1), "play": (0x0300, 1),
+}
 
 
 class ControlRecords:
@@ -27,8 +32,10 @@ class ControlRecords:
         self.lane = lane
         self.skip = 0
 
-    def observe(self, data):
+    def observe(self, data, gate=None):
+        """Return the offset of the last header byte when the one-shot gate matches."""
         view = memoryview(data)
+        hold_at = None
         while view and self.lane[0]:
             if self.skip:
                 n = min(self.skip, len(view))
@@ -47,12 +54,54 @@ class ControlRecords:
             else:
                 self.skip = int.from_bytes(self.prefix[:4], "big")
                 kind = int.from_bytes(self.prefix[4:6], "big")
-                if len(self.records) < 32768:
+                if self.records is not None and len(self.records) < 32768:
                     self.records.append((time.clock_gettime_ns(time.CLOCK_MONOTONIC), self.direction, kind))
+                if gate and gate.matches(kind):
+                    hold_at = len(data) - len(view) - 1
             self.prefix.clear()
+        return hold_at
 
 
-async def forward(reader, writer, rtt_ms, counters, trace=None):
+class InjectedDisconnect(ConnectionError):
+    """Close just the stream selected for the seek trial."""
+
+
+class SeekGate:
+    def __init__(self, directory, phase, disconnect=False):
+        self.directory = directory
+        self.kind, self.remaining = SEEK_PHASES[phase]
+        self.disconnect = disconnect
+        self.result = {"phase": phase}
+
+    def matches(self, kind):
+        if kind != self.kind or not self.remaining or not (self.directory / "armed").exists():
+            return False
+        self.remaining -= 1
+        return self.remaining == 0
+
+    async def hold(self):
+        (self.directory / "held").touch()
+        start = time.monotonic()
+        while not (self.directory / "release").exists():
+            if time.monotonic() - start >= 10:
+                self.result["timed_out"] = True
+                return
+            await asyncio.sleep(0.005)
+        self.result["held_ms"] = round((time.monotonic() - start) * 1000, 1)
+        return self.disconnect
+
+
+async def disconnect_after_accept(reader, gate, retry):
+    # The positive reply starts with a record header (only the producer sends a preface).
+    # Drop it before Vivi sees acceptance. No reply body or media is needed.
+    header = await asyncio.wait_for(reader.readexactly(24), 10)
+    if int.from_bytes(header[4:6], "big") == 0x8008:
+        gate.result["acceptances_withheld"] = gate.result.get("acceptances_withheld", 0) + 1
+        if retry or await gate.hold():
+            raise InjectedDisconnect
+
+
+async def forward(reader, writer, rtt_ms, counters, trace=None, gate=None):
     """Preserve ordered bytes with bounded independent delay and backpressure in this direction."""
     queue = asyncio.Queue(maxsize=QUEUE)
     loop = asyncio.get_running_loop()
@@ -65,7 +114,17 @@ async def forward(reader, writer, rtt_ms, counters, trace=None):
                 await queue.put((loop.time(), error))
                 return
             if trace and trace.direction == "send":
-                trace.observe(data)
+                hold_at = trace.observe(data, gate)
+                if hold_at is not None:
+                    # Forward everything up to the last header byte. The presenter
+                    # can finish preceding records but cannot dispatch this request.
+                    if hold_at:
+                        await queue.put((loop.time(), data[:hold_at]))
+                    if await gate.hold():
+                        # Let the forwarding task drain the prefix before it closes the stream.
+                        await queue.put((loop.time(), InjectedDisconnect()))
+                        return
+                    data = data[hold_at:]
             await queue.put((loop.time(), data))
             if not data:
                 return
@@ -110,12 +169,13 @@ async def run(args):
         "connections": 0, "peak_connections": 0, "refused_connections": 0,
         "half_close_timeouts": 0, "bytes_forwarded": 0, "split_chunks": 0,
     }
-    records = []
+    records = [] if args.trace_control else None
+    gate = SeekGate(args.report.parent, args.hold_seek, args.disconnect) if args.hold_seek else None
     pending = set()
     servers = []
     routes = {}
 
-    async def relay(reader, writer, upstream):
+    async def relay(reader, writer, upstream, name):
         task = asyncio.current_task()
         if len(pending) >= 16:
             counters["refused_connections"] += 1
@@ -126,14 +186,21 @@ async def run(args):
         peer = None
         pumps = []
         try:
+            retry = args.disconnect_retry and name == gate.kind and gate.result.get("disconnections") == 1
+            selected = retry or (gate and gate.matches(name))
+            if selected and not args.after_accept and (retry or await gate.hold()):
+                raise InjectedDisconnect
             upstream_reader, peer = await asyncio.open_unix_connection(upstream, limit=CHUNK * QUEUE)
             counters["connections"] += 1
             # Only the producer sends a preface. Its kind also selects tracing for the reply stream.
             lane = [True]
             pumps = [
                 asyncio.create_task(forward(reader, peer, args.rtt_ms, counters,
-                                            ControlRecords("send", records, lane) if args.trace_control else None)),
-                asyncio.create_task(forward(upstream_reader, writer, args.rtt_ms, counters,
+                                            ControlRecords("send", records, lane) if args.trace_control or gate else None,
+                                            gate)),
+                asyncio.create_task(disconnect_after_accept(upstream_reader, gate, retry)
+                                    if selected and args.after_accept else
+                                    forward(upstream_reader, writer, args.rtt_ms, counters,
                                             ControlRecords("receive", records, lane) if args.trace_control else None)),
             ]
             # Closing a Vivid channel shuts down both socket directions. Leave enough time for
@@ -145,9 +212,11 @@ async def run(args):
             if draining:
                 drain_seconds = 1 + 2 * args.rtt_ms / 1000 + QUEUE * CHUNK / BYTES_PER_SECOND
                 await asyncio.wait_for(asyncio.gather(*draining), drain_seconds)
+        except InjectedDisconnect:
+            gate.result["disconnections"] = gate.result.get("disconnections", 0) + 1
         except TimeoutError:
             counters["half_close_timeouts"] += 1
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, asyncio.IncompleteReadError):
             pass
         finally:
             for pump in pumps:
@@ -180,22 +249,30 @@ async def run(args):
     process = None
     with tempfile.TemporaryDirectory(prefix="vivi-delay-", dir="/tmp") as temp:
         try:
+            lane_gate = gate and gate.kind in CLASSES
+            endpoints = {name: environment.get(f"VIVID_ENDPOINT_{name}") for name in CLASSES}
+            if lane_gate:
+                # Mirror SDK discovery before assigning separate local listeners. Some
+                # presenters serve every class on one upstream Unix socket.
+                endpoints["BULK"] = endpoints["BULK"] or endpoints["CONTROL"]
+                endpoints["REALTIME"] = endpoints["REALTIME"] or endpoints["BULK"]
             for name in CLASSES:
                 key = f"VIVID_ENDPOINT_{name}"
-                endpoint = environment.get(key)
+                endpoint = endpoints[name]
                 if not endpoint:
                     continue
-                if endpoint not in routes:
+                route_key = (endpoint, name if lane_gate else None)
+                if route_key not in routes:
                     if not endpoint.startswith("unix:/"):
                         raise ValueError("this fixture requires an inherited local Unix endpoint")
                     local = Path(temp) / f"route-{len(routes)}"
 
-                    async def accept(reader, writer, path=endpoint[5:]):
-                        await relay(reader, writer, path)
+                    async def accept(reader, writer, path=endpoint[5:], lane_name=name):
+                        await relay(reader, writer, path, lane_name)
 
                     servers.append(await asyncio.start_unix_server(accept, path=local, limit=CHUNK * QUEUE))
-                    routes[endpoint] = f"unix:{local}"
-                environment[key] = routes[endpoint]
+                    routes[route_key] = f"unix:{local}"
+                environment[key] = routes[route_key]
             if "VIVID_ENDPOINT_CONTROL" not in environment:
                 raise ValueError("launch this fixture inside its dedicated presenter pane")
             process = await asyncio.create_subprocess_exec(
@@ -226,6 +303,8 @@ async def run(args):
             if args.trace_control:
                 counters["control_trace"] = records
                 counters["control_trace_saturated"] = len(records) == 32768
+            if gate:
+                counters["seek_gate"] = gate.result
             args.report.write_text(json.dumps(dict(rtt_ms=args.rtt_ms,
                 bytes_per_second_per_direction=BYTES_PER_SECOND, **counters)) + "\n")
 
@@ -233,8 +312,19 @@ async def run(args):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--trace-control", action="store_true")
+    cli.add_argument("--hold-seek", choices=SEEK_PHASES)
+    cli.add_argument("--disconnect", action="store_true")
+    cli.add_argument("--disconnect-retry", action="store_true")
+    cli.add_argument("--after-accept", action="store_true")
     cli.add_argument("--rtt-ms", type=int, required=True, choices=(0, 50, 150, 400))
     cli.add_argument("--vivi", type=Path, required=True)
     cli.add_argument("--media", type=Path, required=True)
     cli.add_argument("--report", type=Path, required=True)
-    raise SystemExit(asyncio.run(run(cli.parse_args())))
+    options = cli.parse_args()
+    if options.disconnect and not options.hold_seek:
+        cli.error("--disconnect requires --hold-seek")
+    if (options.disconnect_retry or options.after_accept) and not (
+        options.disconnect and options.hold_seek in ("open-video", "open-audio")
+    ):
+        cli.error("acceptance and retry faults require a selected media lane disconnect")
+    raise SystemExit(asyncio.run(run(options)))

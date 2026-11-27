@@ -3,12 +3,14 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 import sys
 import tempfile
 import time
+from pathlib import Path
+
+from fixtures.delayed_vivi import SEEK_PHASES
 
 
 def linked(tracks):
@@ -32,15 +34,20 @@ def measure(args, rtt):
         env.pop("VIVIDO_WINDOW_ID", None)
         route = root / "route.json"
         startup = root / "startup"
+        phase = args.disconnect_seek or args.hold_seek
         child = [
             sys.executable, scripts / "fixtures/delayed_vivi.py", "--vivi", args.vivi,
             "--media", args.media, "--rtt-ms", str(rtt), "--report", route,
             *(["--trace-control"] if args.trace_control else []),
+            *(["--hold-seek", phase] if phase else []),
+            *(["--disconnect"] if args.disconnect_seek else []),
+            *(["--disconnect-retry"] if args.disconnect_retry else []),
+            *(["--after-accept"] if args.after_accept else []),
         ]
         with startup.open("w") as out:
             host = subprocess.Popen(
                 [args.vivido, "--headless", "--foreground", "--session", f"vivi-rtt-{rtt}",
-                 "--headless-size", "120x40", "-e", *child],
+                 "--headless-size", "120x40", *(["--hold"] if args.disconnect_seek else []), "-e", *child],
                 env=env, stdout=out, stderr=subprocess.DEVNULL, start_new_session=True,
             )
         started = time.monotonic()
@@ -55,16 +62,27 @@ def measure(args, rtt):
 
         try:
             while time.monotonic() < deadline and host.poll() is None:
-                found = re.search(r"^VIVIDO_SOCKET=(.+?); export VIVIDO_SOCKET$", startup.read_text(), re.M)
+                found = re.search(r"^VIVIDO_SOCKET=(.+?); export VIVIDO_SOCKET$", startup.read_text(), re.MULTILINE)
                 if found:
                     socket = found[1]
                     break
                 time.sleep(0.05)
             if not socket:
                 raise RuntimeError("private presenter did not start")
-            window = str(json.loads(msg("list-windows"))["windows"][0]["window_id"])
+            while time.monotonic() < deadline and host.poll() is None and not route.exists():
+                windows = json.loads(msg("list-windows"))["windows"]
+                if windows:
+                    window = str(windows[0]["window_id"])
+                    break
+                time.sleep(0.05)
+            if window is None:
+                raise RuntimeError("private producer window did not stay open")
+            peer = None
+            if args.seek_peer or args.disconnect_seek:
+                peer = msg("create-window", "--no-activate", "-e", args.vivi, "--fullscreen", args.media).strip()
             while time.monotonic() < deadline and host.poll() is None:
-                if linked(json.loads(msg("vivid", "tracks", "--window-id", window))["tracks"]):
+                targets = [window, peer] if peer else [window]
+                if all(linked(json.loads(msg("vivid", "tracks", "--window-id", w))["tracks"]) for w in targets):
                     break
                 time.sleep(0.15)
             else:
@@ -75,10 +93,14 @@ def measure(args, rtt):
                  "--socket", socket, "--window", window, "--cycles", str(args.cycles),
                  "--frame-us", "41667", "--transition-timeout", str(args.transition_timeout),
                  *(["--resume-during-advance"] if args.resume_during_advance else []),
+                 *(["--seek-gate-dir", root] if phase else []),
+                 *(["--disconnect-seek", phase] if args.disconnect_seek else []),
+                 *(["--disconnect-retry"] if args.disconnect_retry else []),
+                 *(["--peer-window", peer] if peer else []),
                  *(["--trace-control"] if args.trace_control else []),
                  *(["--paused-eof-pts-us", str(args.paused_eof_pts_us)]
                    if args.paused_eof_pts_us is not None else [])],
-                env=env, capture_output=True, text=True,
+                env=env, capture_output=True, text=True, check=False,
                 timeout=10 + args.cycles * (2 + 4 * args.transition_timeout),
             )
             result["cycles"] = [
@@ -98,15 +120,24 @@ def measure(args, rtt):
                         if event["event"] == "track_lost":
                             state = event["data"]
                             failure = state["failure"]
-                            losses.append({"track": event["track"], "generation": state["channel_generation"],
-                                           "kind": failure["kind"], "io_kind": failure["io_kind"],
-                                           "error_code": failure["error_code"]})
+                            loss = {"track": event["track"], "generation": state["channel_generation"],
+                                    "kind": failure["kind"], "io_kind": failure["io_kind"],
+                                    "error_code": failure["error_code"]}
+                            diagnostic = failure.get("diagnostic", "")
+                            if diagnostic == "linked audio output clock stalled":
+                                loss["cause"] = "linked_clock_stall"
+                            elif diagnostic.startswith("audio output stream error:"):
+                                loss["cause"] = "output_stream_error"
+                            losses.append(loss)
                     result["track_losses"] = losses
                 except (KeyError, ValueError, OSError, subprocess.SubprocessError):
                     pass
         finally:
+            if phase:
+                # Let a failed driver retire Vivi even if it stopped before sending Resume.
+                (root / "release").touch()
             if socket and host.poll() is None:
-                if window:
+                if window and not route.exists():
                     try:
                         msg("typing", "q", "--window-id", window)
                     except (OSError, subprocess.SubprocessError):
@@ -128,8 +159,19 @@ def measure(args, rtt):
             if route.exists():
                 transport = json.loads(route.read_text())
                 result["transport"] = transport
-                if result.get("passed") and (transport["refused_connections"] or transport["producer_exit"]):
-                    result.update(passed=False, error="relay rejected a connection or producer exited with an error")
+                control_lost = args.disconnect_seek and phase not in ("open-audio", "open-video")
+                expected_exit = int(bool(control_lost or (phase == "open-video" and args.disconnect_retry)))
+                if result.get("passed") and (transport["refused_connections"] or transport["producer_exit"] != expected_exit):
+                    result.update(passed=False, error="relay refused a connection or producer exit status was unexpected")
+                if phase and result.get("passed") and "held_ms" not in transport["seek_gate"]:
+                    result.update(passed=False, error="seek request did not observe a gate release")
+                if result.get("passed") and args.disconnect_seek:
+                    gate = transport["seek_gate"]
+                    expected = 1 + args.disconnect_retry
+                    if gate.get("disconnections") != expected or transport["half_close_timeouts"]:
+                        result.update(passed=False, error="unexpected number of disconnects or relay drain timeout")
+                    elif args.after_accept and gate.get("acceptances_withheld") != expected:
+                        result.update(passed=False, error="presenter acceptance was not withheld on each disconnected lane")
             elif result.get("passed"):
                 result.update(passed=False, error="producer did not retire within the fixture teardown deadline")
         return result
@@ -143,11 +185,26 @@ if __name__ == "__main__":
     cli.add_argument("--transition-timeout", type=int, choices=range(1, 61), default=8, metavar="SECONDS")
     cli.add_argument("--paused-eof-pts-us", type=int)
     cli.add_argument("--resume-during-advance", action="store_true")
+    phase = cli.add_mutually_exclusive_group()
+    phase.add_argument("--hold-seek", choices=SEEK_PHASES,
+                       help="hold this outgoing request until the smoke test sends Resume")
+    phase.add_argument("--disconnect-seek", choices=SEEK_PHASES,
+                       help="disconnect at this seek phase and check isolation against a second producer")
+    cli.add_argument("--disconnect-retry", action="store_true", help="also disconnect the replacement lane's retry")
+    cli.add_argument("--after-accept", action="store_true", help="disconnect after the presenter accepts the new lane")
+    cli.add_argument("--seek-peer", action="store_true",
+                     help="require a second Vivi in the same presenter to keep playing during the hold")
     cli.add_argument("--trace-control", action="store_true")
     cli.add_argument("--cycles", type=int, default=3)
     arguments = cli.parse_args()
     if not 1 <= arguments.cycles <= 50:
         cli.error("cycles must be between 1 and 50")
+    if arguments.seek_peer and not (arguments.hold_seek or arguments.disconnect_seek):
+        cli.error("--seek-peer requires a held seek")
+    if arguments.disconnect_seek and (arguments.paused_eof_pts_us is not None or arguments.resume_during_advance):
+        cli.error("run playback cycles and paused EOF separately from the disconnect trial")
+    if (arguments.disconnect_retry or arguments.after_accept) and arguments.disconnect_seek not in ("open-video", "open-audio"):
+        cli.error("--disconnect-retry and --after-accept require an audio or video lane disconnect")
     rows = []
     for latency in arguments.rtt_ms:
         rows.append(measure(arguments, latency))

@@ -2520,23 +2520,23 @@ fn seek_video_generation(
         let surface_status = session.query_surface(surface);
         let video_open = video_open
             .join()
-            .map_err(|_| io::Error::other("video channel handshake panicked"))??;
+            .map_err(|_| io::Error::other("video channel handshake panicked"))?;
         let audio_open = audio_open.map(|open| {
             open.join()
                 .unwrap_or_else(|_| Err(io::Error::other("audio channel handshake panicked")))
         });
         Ok((video_open, audio_open, surface_status?))
     })?;
-    *channel = Arc::new(video_open);
-    let next_audio = advanced
-        .zip(audio_open)
-        .and_then(|(audio, opened)| match opened {
+    *channel = Arc::new(video_open.or_else(|error| reopen_seek_lane(client, video, error))?);
+    let next_audio = advanced.zip(audio_open).and_then(|(audio, opened)| {
+        match opened.or_else(|error| reopen_seek_lane(client, &audio.track, error)) {
             Ok(channel) => Some((audio, Arc::new(channel))),
             Err(error) => {
                 retire_unavailable_seek_audio(client, &audio.track, &error);
                 None
             }
-        });
+        }
+    });
     let target_primed = surface_status
         .active_slots
         .iter()
@@ -2579,6 +2579,33 @@ fn seek_video_generation(
         *local_audio = Some(audio_player::prepare_video(path, Some(target_pts))?);
     }
     Ok((audio, activation))
+}
+
+fn reopen_seek_lane(
+    session: &mut vivid_sdk::Session,
+    track: &Track,
+    error: io::Error,
+) -> io::Result<TrackChannel> {
+    if !matches!(
+        error.kind(),
+        io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+    ) || presenter_code(&error).is_some()
+        || crate::ffmpeg::native_io_cancelled()
+    {
+        return Err(error);
+    }
+    // The presenter may already have accepted the lost connection. Fence just
+    // this lane before its one retry. The seek already flushed the media epoch.
+    session.advance_channel(
+        track,
+        vivid_protocol::registry::channel_advance_reason::RECOVERY,
+        &RequestMetadata::default(),
+    )?;
+    session.open_track_channel(track)
 }
 
 fn advance_presenter_audio_for_seek(

@@ -129,9 +129,25 @@ allocation profiling, PTY byte counts and queue occupancy were not measured by t
 
 ## Remaining verification limits
 
-The 0/50/150/400 ms synthetic RTT/jitter/throughput matrix, exhaustive failure injection at every
-seek phase, partial-write/reconnect/detach/reattach matrix, and FFmpeg 5/6/7 plus Windows builds
-remain unverified. One dedicated Vivido regression instance stalled during application shutdown
+The direct macOS VP9/Opus route completed 50 pause/resume cycles at each of 0, 50, 150 and
+400 ms added RTT. To interrupt a particular seek phase, run `python3 tests/delayed_playback.py`
+with `--hold-seek` and `--seek-peer`. The relay can hold either channel advance, either flush,
+either replacement lane open, or the first PLAY after the seek. The test sends Resume while
+that operation is pending and measures the other window's audio clock and presentation IDs.
+On the 400 ms long-GOP H.264/AAC route this exposed a presenter watchdog that counted decoder
+pre-roll toward its device timeout. The audio output now starts that interval when enabled.
+
+Use `--disconnect-seek` to close a private test connection at a selected seek boundary.
+For `open-video` and `open-audio`, `--after-accept` withholds a positive opening reply and
+`--disconnect-retry` also drops the retry. On a single disconnect Vivi now advances only the
+affected lane, reopens it once, and keeps the linked seek on its existing surface and media
+epoch. A second seek exercises the resulting unequal lane generations. If both openings fail,
+video can continue without the audio lane, while failure of the primary video lane retires
+the affected producer.
+
+Native demux failures inside a seek, the full partial-write and remote reconnect matrix, and
+FFmpeg 5/6/7 plus native Windows playback still need qualification. One dedicated Vivido
+regression instance stalled during application shutdown
 and required terminating that owned test process; Vivido-wide shutdown was not changed by this
 playback work. No user's network configuration was altered. Native input interruption is
 cooperative; a decoder/library call that ignores interruption is not made preemptible by these
