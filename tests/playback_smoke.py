@@ -36,6 +36,8 @@ def main():
     parser.add_argument("--presenter-pid", type=int, help="private headless presenter started by the fixture")
     parser.add_argument("--seek-gate-dir", type=Path, help="private directory of the one-shot seek relay")
     parser.add_argument("--disconnect-seek", help="selected disconnect phase of the isolated relay")
+    parser.add_argument("--demux-fault", choices=("audio-reopen", "video-read"),
+                        help="observe the source failure injected by the private seek relay")
     parser.add_argument("--disconnect-retry", action="store_true")
     parser.add_argument("--peer-window", help="second window whose linked tracks must progress during the hold")
     parser.add_argument("--frame-us", type=int, default=40_000)
@@ -46,7 +48,7 @@ def main():
         parser.error("resource checks require the peer and at least two cycles")
     if args.peer_window and not (args.seek_gate_dir or args.resource_dir):
         parser.error("--peer-window requires a held seek")
-    if args.disconnect_seek and not (args.seek_gate_dir and args.peer_window):
+    if (args.disconnect_seek or args.demux_fault) and not (args.seek_gate_dir and args.peer_window):
         parser.error("a disconnect trial requires its private relay and peer window")
     targets = [int(value) for value in args.seek_targets.split(",")]
     if args.cycles < 1 or not targets:
@@ -144,12 +146,12 @@ def main():
                 if not any(counts.values()):
                     return counts
             time.sleep(0.04)
-        raise RuntimeError("producer exit and presenter cleanup did not complete by the disconnect deadline")
+        raise RuntimeError("producer exit and presenter cleanup did not complete by the retirement deadline")
 
-    def disconnect_outcome(old_video, target_us, nodes):
-        deadline = time.monotonic() + args.transition_timeout
+    def observe_retirement(old_video, target_us, nodes, started):
+        deadline = started + args.transition_timeout
         result = {}
-        if args.disconnect_seek == "open-audio":
+        if args.disconnect_seek == "open-audio" or args.demux_fault == "audio-reopen":
             first = None
             while time.monotonic() < deadline:
                 tracks = json.loads(command("vivid", "tracks"))["tracks"]
@@ -167,7 +169,8 @@ def main():
                             assert scene_nodes(video["session_id"]) == nodes
                             result.update(video_binding=binding(video), nodes=nodes,
                                           video_pts_us=[first["last_presented_pts_us"], pts],
-                                          receipts=[first["last_presentation_id"], video["last_presentation_id"]])
+                                          receipts=[first["last_presentation_id"], video["last_presentation_id"]],
+                                          video_continued_ms=round((time.monotonic() - started) * 1000, 1))
                             break
                 time.sleep(0.04)
             else:
@@ -273,8 +276,8 @@ def main():
             command("typing", " ")
         old_video, old_audio = wait_for(lambda v, a: a["playback"]["paused"] is True)
         lane_lost = args.disconnect_seek in ("open-audio", "open-video")
-        nodes = scene_nodes(old_video["session_id"]) if lane_lost else []
-        if lane_lost:
+        nodes = scene_nodes(old_video["session_id"]) if lane_lost or args.demux_fault else []
+        if lane_lost or args.demux_fault:
             assert any(node[2:] == (old_video["context_id"], old_video["surface_id"]) for node in nodes)
         video_gen = old_video["channel_generation"]
         audio_gen = old_audio["channel_generation"]
@@ -316,13 +319,14 @@ def main():
         command("typing", " ")
         if args.seek_gate_dir:
             (args.seek_gate_dir / "release").touch()
-        if args.disconnect_seek and (not lane_lost or args.disconnect_retry):
-            outcome = disconnect_outcome(old_video, target_us, nodes)
+        if args.demux_fault or (args.disconnect_seek and (not lane_lost or args.disconnect_retry)):
+            outcome = observe_retirement(old_video, target_us, nodes, resume_started)
             elapsed_ms = round((time.monotonic() - resume_started) * 1000, 1)
             after = peer_sample()
             assert after["bindings"] == current["bindings"]
             peer["peer"].update(after_cleanup=after, continued=peer_second(after))
-            print(json.dumps({"disconnect_seek": args.disconnect_seek, "edge": edge, "elapsed_ms": elapsed_ms,
+            fault = {"demux_fault": args.demux_fault} if args.demux_fault else {"disconnect_seek": args.disconnect_seek}
+            print(json.dumps({**fault, "edge": edge, "elapsed_ms": elapsed_ms,
                               "original_bindings": [binding(old_video), binding(old_audio)], **outcome, **peer}), flush=True)
             return
         resumed_video, resumed_audio = wait_for(
@@ -445,11 +449,31 @@ def main():
             assert still_video["last_presented_pts_us"] == frame, "paused target picture advanced"
             assert still_audio["playback"]["clock_pts_us"] == clock, "paused target clock advanced"
         before = video["last_presented_pts_us"]
+        if args.trace_control:
+            timings["resume_requested_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         command("typing", " ")
         wait_for(lambda v, a: a["playback"]["paused"] is False and v["last_presented_pts_us"] > before)
+        if args.trace_control:
+            timings["resume_visible_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         time.sleep(0.4)
         video, audio = current_pair("after playback resumed")
+        if args.trace_control:
+            timings["offset_observed_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         offset = audio["playback"]["clock_pts_us"] - video["last_presented_pts_us"]
+        if abs(offset) > 80_000 and args.trace_control:
+            # Preserve the failing sample and whether the same bindings catch up afterward.
+            observed = time.monotonic()
+            samples = []
+            for index in range(6):
+                if index:
+                    time.sleep(0.2)
+                    video, audio = current_pair("while tracing the resumed A/V offset")
+                samples.append({"elapsed_ms": round((time.monotonic() - observed) * 1000, 1),
+                                "video_binding": binding(video), "audio_binding": binding(audio),
+                                "video_us": video["last_presented_pts_us"], "receipt": video["last_presentation_id"],
+                                "audio_us": audio["playback"]["clock_pts_us"]})
+            print(json.dumps({"cycle": cycle + 1, "offset_failure_us": offset, "samples": samples, **timings}),
+                  flush=True)
         assert abs(offset) <= 80_000, f"A/V offset exceeded 80 ms: {offset}"
         print(json.dumps({"cycle": cycle + 1, "offset_us": offset, "seek_ms": latency_ms, **timings}), flush=True)
         return offset

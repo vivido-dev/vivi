@@ -5,7 +5,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use vivid_protocol::resource::{Resource, TokenBucket};
-use vivid_sdk::{ProducerAuthentication, ProducerConfig, Session};
+use vivid_protocol::revision::ChannelGeneration;
+use vivid_sdk::{
+    ProducerAuthentication, ProducerConfig, Session, Track, TrackQueryHandle, TrackStatus,
+};
 
 use crate::cli::Config;
 use crate::protocol::registry::{
@@ -13,7 +16,10 @@ use crate::protocol::registry::{
 };
 
 pub struct VividClient {
+    // Drop the session first so closing its reader releases any pending status request.
     session: Session,
+    clock_observation: ClockObservation,
+    clock_query: Option<TrackQueryHandle>,
     verbose: bool,
     offline: bool,
 }
@@ -34,7 +40,9 @@ impl VividClient {
             return Err(error);
         }
         Ok(Self {
+            clock_query: session.track_query_handle(),
             session,
+            clock_observation: ClockObservation::default(),
             verbose: config.verbose,
             offline: config.is_dry_run(),
         })
@@ -44,7 +52,9 @@ impl VividClient {
     #[cfg(test)]
     pub fn from_session(session: Session) -> Self {
         Self {
+            clock_query: session.track_query_handle(),
             session,
+            clock_observation: ClockObservation::default(),
             verbose: false,
             offline: false,
         }
@@ -77,6 +87,104 @@ impl VividClient {
 
     pub fn is_offline(&self) -> bool {
         self.offline
+    }
+
+    pub fn invalidate_clock_observation(&mut self) {
+        self.clock_observation.binding = None;
+    }
+
+    /// Observe the presenter's running clock while the coordinator continues feeding video.
+    pub fn poll_clock_started(&mut self, track: &Track, epoch: u32) -> io::Result<bool> {
+        let binding = ClockBinding {
+            context: track.context_id(),
+            surface: track.surface_id(),
+            track: track.id(),
+            generation: track.channel_generation(),
+            epoch,
+            hold_serial: track.playback_hold().map(|hold| hold.serial),
+        };
+        let Some(query) = &self.clock_query else {
+            return Ok(binding.started(&self.session.query_track(track)?));
+        };
+        self.clock_observation.poll(binding, || {
+            let query = query.clone();
+            let track = track.clone();
+            thread::Builder::new()
+                .name("vivi-clock".into())
+                .spawn(move || query(&track).map(|status| binding.started(&status)))
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ClockBinding {
+    context: u64,
+    surface: u64,
+    track: u64,
+    generation: ChannelGeneration,
+    epoch: u32,
+    hold_serial: Option<u64>,
+}
+
+impl ClockBinding {
+    fn started(self, status: &TrackStatus) -> bool {
+        status.context_id == self.context
+            && status.surface_id == self.surface
+            && status.track_id == self.track
+            && status.channel_generation == self.generation
+            && status.media_epoch == self.epoch
+            && status.playback_hold.as_ref().map(|hold| hold.serial) == self.hold_serial
+            && status.playback_state.as_ref().is_some_and(|state| {
+                // Playback state key 3 reports the physical clock and key 5 its media epoch.
+                let value = |key| {
+                    state
+                        .iter()
+                        .find(|(id, _)| *id == key)
+                        .and_then(|(_, v)| v.as_u64())
+                };
+                value(3) == Some(2) && value(5) == Some(u64::from(self.epoch))
+            })
+    }
+}
+
+#[derive(Default)]
+struct ClockObservation {
+    binding: Option<ClockBinding>,
+    worker: Option<thread::JoinHandle<io::Result<bool>>>,
+}
+
+impl ClockObservation {
+    fn poll(
+        &mut self,
+        binding: ClockBinding,
+        spawn: impl FnOnce() -> io::Result<thread::JoinHandle<io::Result<bool>>>,
+    ) -> io::Result<bool> {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            return Ok(false);
+        }
+        if let Some(worker) = self.worker.take() {
+            let result = worker
+                .join()
+                .map_err(|_| io::Error::other("clock observation worker panicked"))?;
+            if self.binding.take() == Some(binding) {
+                return result;
+            }
+        }
+        self.worker = Some(spawn()?);
+        self.binding = Some(binding);
+        Ok(false)
+    }
+}
+
+impl Drop for ClockObservation {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -243,8 +351,56 @@ pub fn producer_config(config: &Config) -> ProducerConfig {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::mpsc;
 
     use super::*;
+
+    #[test]
+    fn delayed_clock_reply_cannot_start_a_new_play_or_generation() {
+        let first = ClockBinding {
+            context: 1,
+            surface: 2,
+            track: 3,
+            generation: ChannelGeneration::ONE,
+            epoch: 1,
+            hold_serial: None,
+        };
+        for replacement in [first, ClockBinding { epoch: 2, ..first }] {
+            let mut observation = ClockObservation::default();
+            let (release, wait) = mpsc::channel();
+            assert!(
+                !observation
+                    .poll(first, || Ok(thread::spawn(move || {
+                        wait.recv().unwrap();
+                        Err(io::Error::other("retired clock"))
+                    })))
+                    .unwrap()
+            );
+            if replacement == first {
+                // PAUSE followed by PLAY can reuse the same binding.
+                observation.binding = None;
+            }
+            assert!(
+                !observation
+                    .poll(replacement, || panic!("second query in flight"))
+                    .unwrap()
+            );
+            release.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut started = 0;
+            while !observation
+                .poll(replacement, || {
+                    started += 1;
+                    Ok(thread::spawn(|| Ok(true)))
+                })
+                .unwrap()
+            {
+                assert!(Instant::now() < deadline);
+                thread::yield_now();
+            }
+            assert_eq!(started, 1);
+        }
+    }
 
     #[test]
     fn timed_delivery_asks_for_catch_up_headroom_within_the_session_contract() {

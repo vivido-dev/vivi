@@ -1160,9 +1160,9 @@ pub fn play_in(
                     readiness.playback_due(started, recovery_delivery_target.is_some())
                 };
                 if playback_poll == Some(PlaybackPoll::ClockStarted) {
-                    let status = client.query_track(&video_track)?;
+                    let clock_started = client.poll_clock_started(&video_track, epoch)?;
                     readiness.received();
-                    if status.playback_state.as_ref().is_some_and(|state| state.iter().any(|(key, value)| *key == 3 && value.as_u64() == Some(2))) {
+                    if clock_started {
                         recovery_delivery_target = None;
                         recovery_attempt = None;
                         timeline.hold(false, None);
@@ -3276,7 +3276,7 @@ struct VideoPauseState<'a> {
 }
 
 fn toggle_video_pause(
-    client: &mut vivid_sdk::Session,
+    client: &mut VividClient,
     video: &Track,
     presenter_audio: Option<PresenterAudioControl<'_>>,
     local_audio: Option<&audio_player::AudioPlayback>,
@@ -3284,6 +3284,7 @@ fn toggle_video_pause(
     timeline_origin_us: i64,
     started: bool,
 ) -> io::Result<()> {
+    client.invalidate_clock_observation();
     // A replacement may be paused and healthy while still priming. Resume may
     // admit its synchronized PLAY; the native barrier decides when clocks start.
     // Retired members keep only the local user intent until they are recreated.
@@ -4339,8 +4340,9 @@ mod tests {
         let mut paused_seek = Some(PausedSeekPreRoll::new(
             origin_us.saturating_add(i64::try_from(held_us).unwrap()),
         ));
+        let mut client = VividClient::from_session(session);
         toggle_video_pause(
-            &mut session,
+            &mut client,
             &audio,
             Some(PresenterAudioControl {
                 track: &audio,
@@ -4388,13 +4390,44 @@ mod tests {
         let channel = Arc::new(channel);
         let channel_lifetime = Arc::downgrade(&channel);
         let draining =
-            DrainedPresenterAudio::finish(audio, Arc::new(AtomicU64::new(0)), channel).unwrap();
+            DrainedPresenterAudio::finish(audio.clone(), Arc::new(AtomicU64::new(0)), channel)
+                .unwrap();
         assert!(
             channel_lifetime.upgrade().is_some(),
             "sending EOS must not close the channel before playback drains"
         );
         drop(draining);
         assert!(channel_lifetime.upgrade().is_none());
+
+        // This transport-only presenter normally answers QUERY_TRACK with OK. Withhold that
+        // reply across GOODBYE to exercise cancellation and joining of the pending observer.
+        let requests_before = presenter.observed().len();
+        presenter.script().drop_reply(messages::OK, 1);
+        assert!(!client.poll_clock_started(&audio, 1).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !presenter.observed()[requests_before..]
+            .iter()
+            .any(|r| r.record_type == messages::QUERY_TRACK)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "presenter did not receive clock query"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+        let (closed, completed) = std::sync::mpsc::channel();
+        let cancel = client.cancel_handle();
+        let closer = thread::spawn(move || {
+            let _ = closed.send(client.close());
+        });
+        let result = completed.recv_timeout(Duration::from_secs(3));
+        if result.is_err() {
+            cancel();
+        }
+        closer.join().unwrap();
+        result
+            .expect("session close waited for the withheld status")
+            .unwrap();
     }
 
     #[test]

@@ -1,8 +1,11 @@
 """Regression for holding a record header across arbitrary Unix stream read boundaries."""
 import asyncio
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from fixtures.delayed_vivi import (
     ControlRecords,
@@ -10,6 +13,7 @@ from fixtures.delayed_vivi import (
     SeekGate,
     disconnect_after_accept,
     forward,
+    prepare_demux_fault,
 )
 
 
@@ -49,6 +53,36 @@ class SeekGateTest(unittest.TestCase):
             media = ControlRecords("send", None, [True])
             self.assertIsNone(media.observe(preface(2) + header, gate))
             self.assertEqual(control.observe(header, gate), len(header) - 1)
+
+
+class DemuxFaultTest(unittest.TestCase):
+    def test_withdrawal_only_removes_the_private_name(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            source = directory / "original.mp4"
+            source.write_bytes(b"intact")
+            alias, withdraw = prepare_demux_fault("audio-reopen", source, directory)
+            with alias.open("rb") as existing:
+                withdraw()
+                self.assertFalse(alias.exists())
+                self.assertEqual(existing.read(), b"intact")
+            self.assertEqual(source.read_bytes(), b"intact")
+
+    def test_truncation_changes_only_the_private_copy_after_release(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            source = directory / "original.mp4"
+            content = bytes(range(64))
+            source.write_bytes(content)
+            probe = {"streams": [{"codec_name": "h264"}],
+                     "packets": [{"pos": "20", "size": "12", "flags": "K__", "pts_time": "14.0"}]}
+            reply = subprocess.CompletedProcess([], 0, stdout=json.dumps(probe))
+            with patch("fixtures.delayed_vivi.subprocess.run", return_value=reply):
+                copy, truncate = prepare_demux_fault("video-read", source, directory)
+            self.assertEqual(copy.read_bytes(), content)
+            self.assertEqual(truncate()["remaining_bytes"], 26)
+            self.assertEqual(copy.read_bytes(), content[:26])
+            self.assertEqual(source.read_bytes(), content)
 
 
 class SeekDisconnectTest(unittest.IsolatedAsyncioTestCase):

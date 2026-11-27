@@ -5,7 +5,9 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import signal
+import subprocess
 import tempfile
 import time
 from pathlib import Path
@@ -66,12 +68,53 @@ class InjectedDisconnect(ConnectionError):
     """Close just the stream selected for the seek trial."""
 
 
+def prepare_demux_fault(mode, source, directory):
+    """Return a fixture-owned playback path and the action to apply before releasing FLUSH."""
+    media = directory / ("source" + source.suffix)
+    if mode == "audio-reopen":
+        media.symlink_to(source.resolve())
+
+        def withdraw():
+            media.unlink()  # The open video descriptor still refers to the original inode.
+            return {"kind": mode}
+
+        return media, withdraw
+
+    # The smoke driver seeks to 20 seconds. Shorten only a new copy inside the key packet
+    # that the H.264 demuxer needs for that seek, after Vivi has inspected the intact source.
+    shutil.copyfile(source, media)
+    probe = subprocess.run([
+        "ffprobe", "-v", "error", "-select_streams", "v:0", "-read_intervals", "20%+#1",
+        "-show_packets", "-show_streams", "-show_entries", "stream=codec_name:packet=flags,pos,size,pts_time",
+        "-of", "json", str(media),
+    ], capture_output=True, text=True, check=True, timeout=15)
+    info = json.loads(probe.stdout)
+    if len(info["packets"]) != 1 or len(info["streams"]) != 1:
+        raise ValueError("missing video key packet")
+    packet, = info["packets"]
+    offset, size = int(packet["pos"]), int(packet["size"])
+    length = media.stat().st_size
+    if (info["streams"][0]["codec_name"] != "h264" or "K" not in packet["flags"] or size < 8
+        or not 0 <= float(packet["pts_time"]) <= 20 or offset < 0 or offset + size > length):
+        raise ValueError("video-read requires a seekable H.264 fixture with a key packet at or before 20 s")
+
+    def truncate():
+        end = offset + size // 2
+        with media.open("r+b") as private_copy:
+            private_copy.truncate(end)
+        return {"kind": mode, "original_bytes": length, "remaining_bytes": end,
+                "packet_offset": offset, "packet_size": size, "packet_pts_s": packet["pts_time"]}
+
+    return media, truncate
+
+
 class SeekGate:
     def __init__(self, directory, phase, disconnect=False):
         self.directory = directory
         self.kind, self.remaining = SEEK_PHASES[phase]
         self.disconnect = disconnect
         self.result = {"phase": phase}
+        self.source_fault = None
 
     def matches(self, kind):
         if kind != self.kind or not self.remaining or not (self.directory / "armed").exists():
@@ -88,6 +131,8 @@ class SeekGate:
                 return
             await asyncio.sleep(0.005)
         self.result["held_ms"] = round((time.monotonic() - start) * 1000, 1)
+        if self.source_fault:
+            self.result["source_fault"] = self.source_fault()
         return self.disconnect
 
 
@@ -252,7 +297,7 @@ async def run(args):
                     if key.startswith("VIVID_") and value:
                         message = message.replace(value, "<redacted>")
                 counters["producer_error"] = message[:512]
-                if args.trace_control:
+                if args.trace_control or args.demux_fault:
                     # Record the worker's error class or transition stage, never peer error bodies.
                     failure = re.fullmatch(r"vivi: presenter audio track [0-9]+ worker failed with ([A-Za-z]+)", message)
                     stage = re.match(r"vivi: presenter audio track [0-9]+ could not (advance|open) (?:after|for) seek", message)
@@ -290,8 +335,20 @@ async def run(args):
                 environment[key] = routes[route_key]
             if "VIVID_ENDPOINT_CONTROL" not in environment:
                 raise ValueError("launch this fixture inside its dedicated presenter pane")
+            media = args.media
+            if args.demux_fault:
+                try:
+                    media, gate.source_fault = prepare_demux_fault(args.demux_fault, media, Path(temp))
+                except (OSError, KeyError, ValueError, subprocess.SubprocessError):
+                    counters["source_setup_error"] = (
+                        "video-read needs ffprobe and a seekable H.264 clip covering 20 seconds"
+                        if args.demux_fault == "video-read" else "could not prepare the private audio source"
+                    )
+                    return 2
+            verbose = args.trace_control or args.demux_fault
             process = await asyncio.create_subprocess_exec(
-                args.vivi, *(["--verbose"] if args.trace_control else []), "--fullscreen", args.media, env=environment, stderr=asyncio.subprocess.PIPE,
+                args.vivi, *(["--verbose"] if verbose else []), "--fullscreen", media,
+                env=environment, stderr=asyncio.subprocess.PIPE,
             )
             if args.resource_check:
                 (args.report.parent / "producer.pid").write_text(str(process.pid))
@@ -333,12 +390,15 @@ if __name__ == "__main__":
     cli.add_argument("--disconnect", action="store_true")
     cli.add_argument("--disconnect-retry", action="store_true")
     cli.add_argument("--resource-check", action="store_true")
+    cli.add_argument("--demux-fault", choices=("audio-reopen", "video-read"))
     cli.add_argument("--after-accept", action="store_true")
     cli.add_argument("--rtt-ms", type=int, required=True, choices=(0, 50, 150, 400))
     cli.add_argument("--vivi", type=Path, required=True)
     cli.add_argument("--media", type=Path, required=True)
     cli.add_argument("--report", type=Path, required=True)
     options = cli.parse_args()
+    if options.demux_fault and (options.hold_seek != "flush-audio" or options.disconnect):
+        cli.error("source faults require a held audio FLUSH with connected lanes")
     if options.disconnect and not options.hold_seek:
         cli.error("--disconnect requires --hold-seek")
     if (options.disconnect_retry or options.after_accept) and not (

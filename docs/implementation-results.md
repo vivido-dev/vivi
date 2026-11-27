@@ -158,7 +158,22 @@ horizon and reserves the linked audio allowance. On the seven-second-GOP H.264/A
 50-record limit. All six alternating bulk and realtime recoveries met the eight-second deadline.
 After realtime loss, each backward seek held the exact 20-second picture and audio clock.
 
-Native demux failures inside a seek, the full partial-write and remote reconnect matrix, and
+The macOS `--demux-fault` trial holds the audio FLUSH of a linked seek to 20 seconds.
+With `audio-reopen`, the fixture withdraws a private filename before FFmpeg opens the
+replacement audio demuxer. Both H.264/AAC and VP9/Opus continued on the original video
+track and surface. With `video-read`, the fixture shortens a private H.264/MP4 copy inside
+the key packet needed for pre-roll. Vivi rejected the incomplete access unit, exited with
+status 1 and released the affected session. All twelve trials passed at 0, 50, 150 and
+400 ms RTT. The peer kept its original bindings and advanced both while the seek was held
+and after cleanup.
+
+On the intact 400 ms H.264 control, a synchronous clock query after Resume stalled video delivery.
+Three of five runs exceeded the 80 ms A/V limit. Vivi now uses one read-only clock observation
+per session and keeps feeding the decoder until the reply arrives. All eleven integrated controls
+passed. Four repeats at 400 ms measured 22.666–45.000 ms of audio lead. Six alternating lane
+recoveries restored the original worker and descriptor counts.
+
+Native seek-call and decoder failures, the full partial-write and remote reconnect matrix, and
 FFmpeg 5/6/7 plus native Windows playback still need qualification. One dedicated Vivido
 regression instance stalled during application shutdown
 and required terminating that owned test process; Vivido-wide shutdown was not changed by this

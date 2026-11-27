@@ -34,13 +34,15 @@ def measure(args, rtt):
         env.pop("VIVIDO_WINDOW_ID", None)
         route = root / "route.json"
         startup = root / "startup"
-        phase = args.disconnect_seek or args.hold_seek
+        phase = "flush-audio" if args.demux_fault else args.disconnect_seek or args.hold_seek
+        observe_retirement = bool(args.disconnect_seek or args.demux_fault)
         child = [
             sys.executable, scripts / "fixtures/delayed_vivi.py", "--vivi", args.vivi,
             "--media", args.media, "--rtt-ms", str(rtt), "--report", route,
             *(["--trace-control"] if args.trace_control else []),
             *(["--hold-seek", phase] if phase else []),
             *(["--disconnect"] if args.disconnect_seek else []),
+            *(["--demux-fault", args.demux_fault] if args.demux_fault else []),
             *(["--disconnect-retry"] if args.disconnect_retry else []),
             *(["--resource-check"] if args.resource_check else []),
             *(["--after-accept"] if args.after_accept else []),
@@ -51,7 +53,7 @@ def measure(args, rtt):
         with startup.open("w") as out:
             host = subprocess.Popen(
                 [args.vivido, "--headless", "--foreground", "--session", f"vivi-rtt-{rtt}",
-                 "--headless-size", "120x40", *(["--hold"] if args.disconnect_seek else []), "-e", *child],
+                 "--headless-size", "120x40", *(["--hold"] if observe_retirement else []), "-e", *child],
                 env=env, stdout=out, stderr=subprocess.DEVNULL, start_new_session=True,
             )
         started = time.monotonic()
@@ -82,10 +84,12 @@ def measure(args, rtt):
             if window is None:
                 raise RuntimeError("private producer window did not stay open")
             peer = None
-            if args.seek_peer or args.disconnect_seek or args.resource_check:
+            if args.seek_peer or observe_retirement or args.resource_check:
                 peer = msg("create-window", "--no-activate", "-e", args.vivi, "--fullscreen",
                            args.peer_media or args.media).strip()
             while time.monotonic() < deadline and host.poll() is None:
+                if route.exists():
+                    raise RuntimeError("producer retired before linked playback started")
                 targets = [window, peer] if peer else [window]
                 if all(linked(json.loads(msg("vivid", "tracks", "--window-id", w))["tracks"]) for w in targets):
                     break
@@ -100,6 +104,7 @@ def measure(args, rtt):
                  *(["--resume-during-advance"] if args.resume_during_advance else []),
                  *(["--resource-dir", root, "--presenter-pid", str(host.pid)] if args.resource_check else []),
                  *(["--seek-gate-dir", root] if phase else []),
+                 *(["--demux-fault", args.demux_fault] if args.demux_fault else []),
                  *(["--disconnect-seek", phase] if args.disconnect_seek else []),
                  *(["--disconnect-retry"] if args.disconnect_retry else []),
                  *(["--peer-window", peer] if peer else []),
@@ -165,12 +170,27 @@ def measure(args, rtt):
             if route.exists():
                 transport = json.loads(route.read_text())
                 result["transport"] = transport
+                if transport.get("source_setup_error"):
+                    result.update(passed=False, error=transport["source_setup_error"])
                 control_lost = args.disconnect_seek and phase not in ("open-audio", "open-video")
-                expected_exit = int(bool(control_lost or (phase == "open-video" and args.disconnect_retry)))
+                video_lost = args.demux_fault == "video-read" or (phase == "open-video" and args.disconnect_retry)
+                expected_exit = int(bool(control_lost or video_lost))
                 if result.get("passed") and (transport["refused_connections"] or transport["producer_exit"] != expected_exit):
                     result.update(passed=False, error="relay refused a connection or producer exit status was unexpected")
                 if phase and result.get("passed") and "held_ms" not in transport["seek_gate"]:
                     result.update(passed=False, error="seek request did not observe a gate release")
+                if args.demux_fault and result.get("passed"):
+                    details = transport["seek_gate"].get("source_fault", {})
+                    if details.get("kind") != args.demux_fault or transport["half_close_timeouts"]:
+                        result.update(passed=False, error="source fault did not run or relay failed to drain")
+                    elif args.demux_fault == "audio-reopen" and transport.get("audio_failures") not in (
+                        {"worker_Other": 1}, {"worker_NotFound": 1},
+                    ):
+                        result.update(passed=False, error="expected one native audio worker failure")
+                    elif args.demux_fault == "video-read" and transport.get("producer_error") not in (
+                        "vivi: access-unit NAL exceeds packet", "vivi: truncated access-unit NAL length",
+                    ):
+                        result.update(passed=False, error="expected the truncated video access unit to be rejected")
                 if result.get("passed") and args.resource_check:
                     expected = {"BULK": (args.cycles + 1) // 2, "REALTIME": args.cycles // 2}
                     if transport.get("resource_drops") != expected or transport["half_close_timeouts"]:
@@ -202,6 +222,8 @@ if __name__ == "__main__":
                        help="disconnect at this seek phase and check isolation against a second producer")
     phase.add_argument("--resource-check", action="store_true",
                        help="on macOS, count live workers and descriptors after alternating media lane losses")
+    phase.add_argument("--demux-fault", choices=("audio-reopen", "video-read"),
+                       help="withdraw the audio source or truncate a private H.264/MP4 copy during seek")
     cli.add_argument("--disconnect-retry", action="store_true", help="also disconnect the replacement lane's retry")
     cli.add_argument("--after-accept", action="store_true", help="disconnect after the presenter accepts the new lane")
     cli.add_argument("--peer-media", type=lambda value: Path(value).resolve(),
@@ -216,11 +238,13 @@ if __name__ == "__main__":
     if arguments.resource_check and (sys.platform != "darwin" or arguments.cycles < 2
                                      or arguments.paused_eof_pts_us is not None or arguments.resume_during_advance):
         cli.error("--resource-check requires macOS and at least two dedicated seek cycles")
-    if arguments.peer_media and not (arguments.resource_check or arguments.seek_peer or arguments.disconnect_seek):
+    if arguments.peer_media and not (
+        arguments.resource_check or arguments.seek_peer or arguments.disconnect_seek or arguments.demux_fault
+    ):
         cli.error("--peer-media requires a two-owner trial")
     if arguments.seek_peer and not (arguments.hold_seek or arguments.disconnect_seek):
         cli.error("--seek-peer requires a held seek")
-    if arguments.disconnect_seek and (arguments.paused_eof_pts_us is not None or arguments.resume_during_advance):
+    if (arguments.disconnect_seek or arguments.demux_fault) and (arguments.paused_eof_pts_us is not None or arguments.resume_during_advance):
         cli.error("run playback cycles and paused EOF separately from the disconnect trial")
     if (arguments.disconnect_retry or arguments.after_accept) and arguments.disconnect_seek not in ("open-video", "open-audio"):
         cli.error("--disconnect-retry and --after-accept require an audio or video lane disconnect")
