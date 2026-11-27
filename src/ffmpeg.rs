@@ -1128,13 +1128,15 @@ impl AudioDecoder {
 
         let mut output_layout = empty_channel_layout();
         unsafe { av_channel_layout_default(&mut output_layout, self.output_channels) };
+        // SAFETY: both initialized layouts are exclusively owned here. FFmpeg 5.1 takes
+        // mutable pointers, and later headers accept the same pointers as const.
         let result = unsafe {
             swr_alloc_set_opts2(
                 &mut self.resampler,
-                &output_layout,
+                &raw mut output_layout,
                 AV_SAMPLE_FMT_FLT,
                 self.output_sample_rate,
-                &input_layout,
+                &raw mut input_layout,
                 sample_format(input_format)?,
                 self.input_sample_rate,
                 0,

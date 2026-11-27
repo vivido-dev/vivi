@@ -173,8 +173,16 @@ per session and keeps feeding the decoder until the reply arrives. All eleven in
 passed. Four repeats at 400 ms measured 22.666–45.000 ms of audio lead. Six alternating lane
 recoveries restored the original worker and descriptor counts.
 
-Native seek-call and decoder failures, the full partial-write and remote reconnect matrix, and
-FFmpeg 5/6/7 plus native Windows playback still need qualification. One dedicated Vivido
+On macOS arm64, Vivi built against FFmpeg 5.1.10, 6.1.6 and 7.1.5 and passed the default
+suite on each. The resampler now passes the two owned channel layouts using pointers accepted
+by all three header versions. A generated 10 ms mono clip produced exactly 480 stereo frames
+at 48 kHz and returned audible samples after a seek. The embedded-presenter suite passed on
+6.1.6 and 7.1.5. On 5.1.10, 13 presenter integration tests failed. The SDK native presenter
+requires FFmpeg 6 or later.
+
+Linux distribution builds for these versions, two-owner playback with each older producer,
+native seek-call and decoder failures, the full partial-write and remote reconnect matrix, and
+native Windows playback still need qualification. One dedicated Vivido
 regression instance stalled during application shutdown
 and required terminating that owned test process; Vivido-wide shutdown was not changed by this
 playback work. No user's network configuration was altered. Native input interruption is

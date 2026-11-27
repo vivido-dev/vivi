@@ -667,38 +667,38 @@ mod tests {
     #[cfg(any(target_os = "macos", target_os = "linux", windows))]
     #[test]
     fn ffmpeg_decodes_generated_pcm_wav_without_an_output_device() {
-        use std::fs;
-        use std::sync::atomic::{AtomicU64, Ordering};
-
         use crate::ffmpeg::AudioDecoder;
+        use std::fs;
 
-        static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
-        let sequence = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "vivi-audio-decoder-{}-{sequence}.wav",
-            std::process::id()
-        ));
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mono.wav");
         fs::write(&path, pcm_wav()).unwrap();
-        let result = (|| {
-            let mut decoder = AudioDecoder::open(&path, 48_000, 2)?;
-            let mut samples = 0_usize;
-            while let Some(frame) = decoder.next_frame()? {
-                samples += frame.samples.len();
+        let mut decoder = AudioDecoder::open(&path, 48_000, 2).unwrap();
+        let read_stereo = |decoder: &mut AudioDecoder| {
+            let mut frames = 0;
+            let mut peak = 0.0_f32;
+            while let Some(frame) = decoder.next_frame().unwrap() {
+                let (stereo, remainder) = frame.samples.as_chunks::<2>();
+                assert!(remainder.is_empty());
+                for [left, right] in stereo {
+                    assert!(left.is_finite());
+                    assert_eq!(left, right, "mono input must reach both output channels");
+                    peak = peak.max(left.abs());
+                    frames += 1;
+                }
             }
-            decoder.seek_to_us(5_000)?;
-            let mut after_seek = 0;
-            while let Some(frame) = decoder.next_frame()? {
-                after_seek += frame.samples.len();
-            }
-            assert!(after_seek > 0 && after_seek < samples);
-            assert!(
-                decoder.first_pts_us().is_some_and(|pts| pts >= 5_000),
-                "seek frame PTS: {:?}",
-                decoder.first_pts_us()
-            );
-            io::Result::Ok(samples)
-        })();
-        let _ = fs::remove_file(&path);
-        assert!(result.unwrap() > 0);
+            assert!(peak > 0.001, "resampled output was silent");
+            frames
+        };
+        // The 10 ms mono fixture yields 480 stereo frames after draining at 48 kHz.
+        assert_eq!(read_stereo(&mut decoder), 480);
+        decoder.seek_to_us(5_000).unwrap();
+        let after_seek = read_stereo(&mut decoder);
+        assert!((1..480).contains(&after_seek));
+        assert!(
+            decoder.first_pts_us().is_some_and(|pts| pts >= 5_000),
+            "seek frame PTS: {:?}",
+            decoder.first_pts_us()
+        );
     }
 }
