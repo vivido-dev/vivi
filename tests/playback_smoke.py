@@ -22,6 +22,7 @@ def main():
     parser.add_argument("--transition-timeout", type=int, default=8, choices=range(1, 61), metavar="SECONDS")
     parser.add_argument("--resume-during-advance", action="store_true",
                         help="resume after a seek changes a track generation and before its target picture")
+    parser.add_argument("--trace-control", action="store_true")
     parser.add_argument("--frame-us", type=int, default=40_000)
     parser.add_argument("--seek-targets", default="20,35", help="alternating seek positions in seconds")
     parser.add_argument("--paused-eof-pts-us", type=int, help="test a paused seek to the last picture, then back")
@@ -92,6 +93,7 @@ def main():
             time.sleep(0.02)
         else:
             raise RuntimeError("seek never exposed a replacement generation")
+        resume_started = time.monotonic()
         edge = [(kind, epoch, generation, pts) for kind, _, epoch, generation, pts, _, _ in last_tracks]
         command("typing", " ")
         resumed_video, resumed_audio = wait_for(
@@ -100,12 +102,13 @@ def main():
             and (v["last_presented_pts_us"] or 0) > target_us + args.frame_us,
             "resume during seek",
         )
+        resume_ms = round((time.monotonic() - resume_started) * 1000, 1)
         first = resumed_video["last_presented_pts_us"]
         wait_for(lambda v, a: a["playback"]["paused"] is False and
                  (v["last_presented_pts_us"] or 0) >= first + 500_000, "continued seek playback")
         print(json.dumps({"resume_during_advance": "passed", "before": [video_gen, audio_gen], "edge": edge,
                           "after": [resumed_video["channel_generation"], resumed_audio["channel_generation"]],
-                          "resumed_pts_us": first}), flush=True)
+                          "resumed_pts_us": first, "resume_ms": resume_ms}), flush=True)
         initial = tracks()
     if args.paused_eof_pts_us is not None:
         if not initial[1]["playback"]["paused"]:
@@ -135,23 +138,40 @@ def main():
         _, still = tracks()
         assert still["playback"]["clock_pts_us"] == frozen, "paused audio clock moved"
         latency_ms = None
+        timings = {}
         if cycle % 3 == 0:
             target = targets[(cycle // 3) % len(targets)]
             started = time.monotonic()
+            if args.trace_control:
+                timings["seek_start_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
             command("typing", f"g{target}")
             command("key", "Enter")
+            previous_video = video["channel_generation"]
+            previous_audio = audio["channel_generation"]
             video, audio = wait_for(
-                lambda v, a: v["last_presented_pts_us"] is not None
+                lambda v, a: v["channel_generation"] > previous_video
+                and a["channel_generation"] > previous_audio and v["last_presentation_id"] > 0
+                and v["last_presented_pts_us"] is not None
                 and target * 1_000_000 <= v["last_presented_pts_us"]
                 <= target * 1_000_000 + args.frame_us
                 and a["playback"]["paused"] is True
                 and abs(a["playback"]["clock_pts_us"] - target * 1_000_000) < args.frame_us,
                 "paused seek to requested frame",
             )
+            if args.trace_control:
+                timings["seek_end_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
             latency_ms = round((time.monotonic() - started) * 1000, 1)
             frame = video["last_presented_pts_us"]
+            clock = audio["playback"]["clock_pts_us"]
+            if args.trace_control:
+                timings.update(target_us=target * 1_000_000, paused_video_us=frame, paused_audio_us=clock,
+                               video_generation=video["channel_generation"], audio_generation=audio["channel_generation"],
+                               video_epoch=video["media_epoch"], audio_epoch=audio["media_epoch"],
+                               presentation_id=video["last_presentation_id"])
             time.sleep(0.2)
-            assert tracks()[0]["last_presented_pts_us"] == frame, "paused target picture advanced"
+            still_video, still_audio = tracks()
+            assert still_video["last_presented_pts_us"] == frame, "paused target picture advanced"
+            assert still_audio["playback"]["clock_pts_us"] == clock, "paused target clock advanced"
         before = video["last_presented_pts_us"]
         command("typing", " ")
         wait_for(lambda v, a: a["playback"]["paused"] is False and v["last_presented_pts_us"] > before)
@@ -160,7 +180,7 @@ def main():
         offset = audio["playback"]["clock_pts_us"] - video["last_presented_pts_us"]
         offsets.append(offset)
         assert abs(offset) <= 80_000, f"A/V offset exceeded 80 ms: {offset}"
-        print(json.dumps({"cycle": cycle + 1, "offset_us": offset, "seek_ms": latency_ms}), flush=True)
+        print(json.dumps({"cycle": cycle + 1, "offset_us": offset, "seek_ms": latency_ms, **timings}), flush=True)
     print(json.dumps({"cycles": args.cycles, "max_abs_offset_us": max(map(abs, offsets))}), flush=True)
 
 

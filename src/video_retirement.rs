@@ -242,6 +242,8 @@ pub(super) fn replace(
         recovery,
         local_audio,
         retained,
+        gain,
+        was_paused: _,
     } = transition;
     let metadata = metadata.map_or_else(seek_request_metadata, Ok)?;
     let restart_local = local_audio.take().is_some();
@@ -309,6 +311,16 @@ pub(super) fn replace(
             audio.rate,
         )
     });
+    // An ordinary timeline advance preserves track gain. Only retirement can recreate the
+    // audio track, which starts at unity and needs the user's gain restored.
+    if audio_retired
+        .as_ref()
+        .is_some_and(|(configuration, _)| configuration.is_some())
+        && client.supports(vivid_protocol::registry::AUDIO_GAIN)
+        && let Some(audio) = &audio
+    {
+        client.set_audio_gain(&audio.track, gain)?;
+    }
     if restart_local && crate::client::local_audio_allowed() {
         *local_audio = Some(audio_player::prepare_video(path, Some(target_pts))?);
     }

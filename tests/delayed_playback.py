@@ -35,6 +35,7 @@ def measure(args, rtt):
         child = [
             sys.executable, scripts / "fixtures/delayed_vivi.py", "--vivi", args.vivi,
             "--media", args.media, "--rtt-ms", str(rtt), "--report", route,
+            *(["--trace-control"] if args.trace_control else []),
         ]
         with startup.open("w") as out:
             host = subprocess.Popen(
@@ -74,6 +75,7 @@ def measure(args, rtt):
                  "--socket", socket, "--window", window, "--cycles", str(args.cycles),
                  "--frame-us", "41667", "--transition-timeout", str(args.transition_timeout),
                  *(["--resume-during-advance"] if args.resume_during_advance else []),
+                 *(["--trace-control"] if args.trace_control else []),
                  *(["--paused-eof-pts-us", str(args.paused_eof_pts_us)]
                    if args.paused_eof_pts_us is not None else [])],
                 env=env, capture_output=True, text=True,
@@ -126,6 +128,7 @@ if __name__ == "__main__":
     cli.add_argument("--transition-timeout", type=int, choices=range(1, 61), default=8, metavar="SECONDS")
     cli.add_argument("--paused-eof-pts-us", type=int)
     cli.add_argument("--resume-during-advance", action="store_true")
+    cli.add_argument("--trace-control", action="store_true")
     cli.add_argument("--cycles", type=int, default=3)
     arguments = cli.parse_args()
     if not 1 <= arguments.cycles <= 50:

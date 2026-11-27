@@ -424,6 +424,19 @@ fn device_replacement_keeps_user_pause_and_seek_while_video_survives() {
                 .iter()
                 .all(|track| track.milestones & vivid_protocol::track::MILESTONE_CLOCK_STARTED != 0)
     });
+    let has_user_gain = || {
+        presenter
+            .inspect_projection_snapshot_with_viewports(&[1].into(), &Default::default())
+            .sources
+            .iter()
+            .any(|source| source.audio_gain == Some(effective_audio_gain(50, false)))
+    };
+    assert!(playing.input.command_for_test(Command::VolumeBy(-50)));
+    until(|| {
+        display(&mut host);
+        playing.check();
+        has_user_gain()
+    });
     let audio = snapshot(&presenter, 1)
         .tracks
         .into_iter()
@@ -481,6 +494,7 @@ fn device_replacement_keeps_user_pause_and_seek_while_video_survives() {
             .iter()
             .all(|track| track.milestones & vivid_protocol::track::MILESTONE_CLOCK_STARTED == 0)
     );
+    assert!(has_user_gain(), "replacement audio lost the user's gain");
     assert!(playing.input.command_for_test(Command::TogglePause));
     playing.finish(Some(&mut host));
 }
@@ -581,6 +595,8 @@ fn replacement_advances_each_members_own_media_epoch() {
             demuxer: &mut demuxer,
             epoch: &mut epoch,
             target_pts: 0,
+            gain: vivid_sdk::AudioGain::UNITY,
+            was_paused: false,
             audio: SeekAudio::Running(Some(audio)),
             retained: &mut retained,
             metadata: None,

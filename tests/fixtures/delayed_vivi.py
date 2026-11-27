@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import signal
 import tempfile
+import time
 
 
 CHUNK = 4096
@@ -15,7 +16,42 @@ BYTES_PER_SECOND = 4 * 1024 * 1024
 CLASSES = ("CONTROL", "INTERACTIVE", "REALTIME", "BULK")
 
 
-async def forward(reader, writer, rtt_ms, counters):
+class ControlRecords:
+    """Read only the preface and record types. Skip bodies without copying or decoding."""
+    def __init__(self, direction, records, lane):
+        self.direction = direction
+        self.records = records
+        self.prefix = bytearray()
+        self.preface = direction == "send"
+        self.lane = lane
+        self.skip = 0
+
+    def observe(self, data):
+        view = memoryview(data)
+        while view and self.lane[0]:
+            if self.skip:
+                n = min(self.skip, len(view))
+                self.skip -= n
+                view = view[n:]
+                continue
+            size = 16 if self.preface else 24
+            n = min(size - len(self.prefix), len(view))
+            self.prefix.extend(view[:n])
+            view = view[n:]
+            if len(self.prefix) < size:
+                continue
+            if self.preface:
+                self.lane[0] = self.prefix[:4] == b"VIVD" and self.prefix[6] == 0
+                self.preface = False
+            else:
+                self.skip = int.from_bytes(self.prefix[:4], "big")
+                kind = int.from_bytes(self.prefix[4:6], "big")
+                if len(self.records) < 32768:
+                    self.records.append((time.clock_gettime_ns(time.CLOCK_MONOTONIC), self.direction, kind))
+            self.prefix.clear()
+
+
+async def forward(reader, writer, rtt_ms, counters, trace=None):
     """Preserve ordered bytes with bounded independent delay and backpressure in this direction."""
     queue = asyncio.Queue(maxsize=QUEUE)
     loop = asyncio.get_running_loop()
@@ -27,6 +63,8 @@ async def forward(reader, writer, rtt_ms, counters):
             except OSError as error:
                 await queue.put((loop.time(), error))
                 return
+            if trace and trace.direction == "send":
+                trace.observe(data)
             await queue.put((loop.time(), data))
             if not data:
                 return
@@ -56,6 +94,8 @@ async def forward(reader, writer, rtt_ms, counters):
                 writer.write(data[1:])
                 await writer.drain()
                 counters["split_chunks"] += 1
+            if trace and trace.direction == "receive":
+                trace.observe(data)
             counters["bytes_forwarded"] += len(data)
             sequence += 1
     finally:
@@ -69,6 +109,7 @@ async def run(args):
         "connections": 0, "peak_connections": 0, "refused_connections": 0,
         "half_close_timeouts": 0, "bytes_forwarded": 0, "split_chunks": 0,
     }
+    records = []
     pending = set()
     servers = []
     routes = {}
@@ -86,9 +127,13 @@ async def run(args):
         try:
             upstream_reader, peer = await asyncio.open_unix_connection(upstream, limit=CHUNK * QUEUE)
             counters["connections"] += 1
+            # Only the producer sends a preface. Its kind also selects tracing for the reply stream.
+            lane = [True]
             pumps = [
-                asyncio.create_task(forward(reader, peer, args.rtt_ms, counters)),
-                asyncio.create_task(forward(upstream_reader, writer, args.rtt_ms, counters)),
+                asyncio.create_task(forward(reader, peer, args.rtt_ms, counters,
+                                            ControlRecords("send", records, lane) if args.trace_control else None)),
+                asyncio.create_task(forward(upstream_reader, writer, args.rtt_ms, counters,
+                                            ControlRecords("receive", records, lane) if args.trace_control else None)),
             ]
             # Closing a Vivid channel shuts down both socket directions. Leave enough time for
             # the bounded reverse queue and its final delayed reply, then release both endpoints.
@@ -167,12 +212,16 @@ async def run(args):
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if args.trace_control:
+                counters["control_trace"] = records
+                counters["control_trace_saturated"] = len(records) == 32768
             args.report.write_text(json.dumps(dict(rtt_ms=args.rtt_ms,
                 bytes_per_second_per_direction=BYTES_PER_SECOND, **counters)) + "\n")
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--trace-control", action="store_true")
     cli.add_argument("--rtt-ms", type=int, required=True, choices=(0, 50, 150, 400))
     cli.add_argument("--vivi", type=Path, required=True)
     cli.add_argument("--media", type=Path, required=True)

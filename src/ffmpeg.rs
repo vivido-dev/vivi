@@ -195,7 +195,7 @@ struct RateClaims {
     untimed_bytes: u64,
 }
 
-fn packet_timestamp(dts_us: i64, pts_us: i64) -> i64 {
+pub(crate) fn packet_timestamp(dts_us: i64, pts_us: i64) -> i64 {
     if dts_us != AV_NOPTS_VALUE {
         dts_us
     } else {

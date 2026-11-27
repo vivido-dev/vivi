@@ -720,6 +720,8 @@ pub fn play_in(
                     client,
                     SeekTransition {
                         path,
+                        gain: effective_audio_gain(volume_percent, muted),
+                        was_paused: timeline.is_paused(),
                         surface: &surface,
                         video: &mut video_track,
                         channel: &mut video_channel,
@@ -735,15 +737,6 @@ pub fn play_in(
                 )?;
                 if group_primed {
                     replacing = video_track.playback_hold().map(|hold| hold.serial);
-                }
-                if group_primed
-                    && client.supports(vivid_protocol::registry::AUDIO_GAIN)
-                    && let Some(audio) = presenter_audio.as_ref()
-                {
-                    client.set_audio_gain(
-                        &audio.track,
-                        effective_audio_gain(volume_percent, muted),
-                    )?;
                 }
 
                 awaiting_keyframe = true;
@@ -936,13 +929,19 @@ pub fn play_in(
                                 Command::SeekTo(target) => seek_target = Some(target),
                             }
                         }
+                        let credit = paused_seek.is_some()
+                            && video_channel.media_credit_available(
+                                media::video_body_len(
+                                    u32::try_from(packet.data.len()).unwrap_or(u32::MAX),
+                                )
+                                .unwrap_or(u32::MAX),
+                            );
                         if let Some(pre_roll) = paused_seek.as_mut()
-                            && pre_roll
-                                .last_query
-                                .is_none_or(|last| last.elapsed() >= Duration::from_millis(100))
+                            && pre_roll.observation_due(Instant::now())
+                            && !(credit && group_primed && pre_roll.awaiting_target_input())
                         {
-                            pre_roll.last_query = Some(Instant::now());
                             let status = client.query_track(&video_track)?;
+                            pre_roll.last_query = Some(Instant::now());
                             pre_roll.observed = status.channel_generation
                                 == video_track.channel_generation()
                                 && status.media_epoch == epoch
@@ -955,15 +954,7 @@ pub fn play_in(
                                 paused_seek = None;
                             }
                         }
-                        let pre_roll_step = paused_seek.as_mut().map(|pre_roll| {
-                            let credit = video_channel.media_credit_available(
-                                media::video_body_len(
-                                    u32::try_from(packet.data.len()).unwrap_or(u32::MAX),
-                                )
-                                .unwrap_or(u32::MAX),
-                            );
-                            pre_roll.step(credit)
-                        });
+                        let pre_roll_step = paused_seek.as_mut().map(|seek| seek.step(credit));
                         if pre_roll_step == Some(PreRollStep::Done) {
                             paused_seek = None;
                         }
@@ -989,6 +980,8 @@ pub fn play_in(
                                 client,
                                 SeekTransition {
                                     path,
+                                    gain: effective_audio_gain(volume_percent, muted),
+                                    was_paused: timeline.is_paused(),
                                     surface: &surface,
                                     video: &mut video_track,
                                     channel: &mut video_channel,
@@ -1004,15 +997,6 @@ pub fn play_in(
                             )?;
                         if group_primed {
                             replacing = video_track.playback_hold().map(|hold| hold.serial);
-                        }
-                        if group_primed
-                            && client.supports(vivid_protocol::registry::AUDIO_GAIN)
-                            && let Some(audio) = presenter_audio.as_ref()
-                        {
-                            client.set_audio_gain(
-                                &audio.track,
-                                effective_audio_gain(volume_percent, muted),
-                            )?;
                         }
 
                         awaiting_keyframe = true;
@@ -1162,7 +1146,16 @@ pub fn play_in(
                     waiting_shown = true;
                     if let Some(ui) = ui.as_ref() { ui.set_message("Waiting for presenter"); ui.redraw()?; }
                 }
-                let playback_poll = readiness.playback_due(started, recovery_delivery_target.is_some());
+                let feeding_paused_group = group_primed && paused_seek.is_some_and(|seek| {
+                    seek.awaiting_target_input() || !seek.observation_due(Instant::now())
+                });
+                let playback_poll = if (feeding_paused_group && send_started.elapsed() < Duration::from_millis(100))
+                    || (started && timeline.is_paused())
+                {
+                    None
+                } else {
+                    readiness.playback_due(started, recovery_delivery_target.is_some())
+                };
                 if playback_poll == Some(PlaybackPoll::ClockStarted) {
                     let status = client.query_track(&video_track)?;
                     if status.playback_state.as_ref().is_some_and(|state| state.iter().any(|(key, value)| *key == 3 && value.as_u64() == Some(2))) {
@@ -1280,34 +1273,31 @@ pub fn play_in(
                         }
                     }
                 }
-                if playback_poll == Some(PlaybackPoll::OutputReady) {
-                    let output_ready =
-                        client.query_track(&video_track)?.milestones & MILESTONE_OUTPUT_READY != 0;
-                    if output_ready && video_start_ready(client, &video_track, presenter_audio.as_ref())? {
-                        start_video_playback(
-                            config,
-                            client,
-                            &surface,
-                            &video_track,
-                            &mut presenter_audio,
-                            &mut local_audio,
-                            play_start_override
-                                .unwrap_or_else(|| first_pts.unwrap_or(packet.pts_us)),
+                if playback_poll == Some(PlaybackPoll::OutputReady)
+                    && video_start_ready(client, &video_track, presenter_audio.as_ref())?
+                {
+                    start_video_playback(
+                        config,
+                        client,
+                        &surface,
+                        &video_track,
+                        &mut presenter_audio,
+                        &mut local_audio,
+                        play_start_override.unwrap_or_else(|| first_pts.unwrap_or(packet.pts_us)),
                         group_primed && timeline.is_paused(),
-)?;
-                        started = true;
-                        recovery_delivery_target = Some(play_start_override.unwrap_or_else(|| first_pts.unwrap_or(timeline_origin_us)));
-                        timeline.hold(true, None);
-                        if timeline.is_paused() {
-                            pause_video_outputs(
-                                client,
-                                &video_track,
-                                presenter_audio.as_ref().map(PresenterAudioControl::running),
-                                local_audio.as_ref(),
-                            )?;
-                        } else {
-                            timeline.started();
-                        }
+                    )?;
+                    started = true;
+                    recovery_delivery_target = Some(play_start_override.unwrap_or_else(|| first_pts.unwrap_or(timeline_origin_us)));
+                    timeline.hold(true, None);
+                    if timeline.is_paused() {
+                        pause_video_outputs(
+                            client,
+                            &video_track,
+                            presenter_audio.as_ref().map(PresenterAudioControl::running),
+                            local_audio.as_ref(),
+                        )?;
+                    } else {
+                        timeline.started();
                     }
                 }
                 Ok(timeline.is_paused())
@@ -1412,6 +1402,9 @@ pub fn play_in(
                 }
                 consecutive_send_failures = 0;
                 last_pts = Some(packet.pts_us);
+                if let Some(seek) = &mut paused_seek {
+                    seek.accept_input(packet.pts_us, packet.dts_us);
+                }
 
                 if started
                     && presenter_audio
@@ -1429,10 +1422,13 @@ pub fn play_in(
                     cancel_presenter_audio(client, &mut presenter_audio);
                 }
 
-                let output_ready = !started
+                let feeding_paused_group = group_primed
+                    && paused_seek.is_some_and(|seek| {
+                        seek.awaiting_target_input() || !seek.observation_due(Instant::now())
+                    });
+                if !started
+                    && !feeding_paused_group
                     && readiness.due()
-                    && client.query_track(&video_track)?.milestones & MILESTONE_OUTPUT_READY != 0;
-                if output_ready
                     && video_start_ready(client, &video_track, presenter_audio.as_ref())?
                 {
                     start_video_playback(
@@ -1725,6 +1721,8 @@ pub fn play_in(
                         client,
                         SeekTransition {
                             path,
+                            gain: effective_audio_gain(volume_percent, muted),
+                            was_paused: timeline.is_paused(),
                             surface: &surface,
                             video: &mut video_track,
                             channel: &mut video_channel,
@@ -1740,15 +1738,6 @@ pub fn play_in(
                     )?;
                     if group_primed {
                         replacing = video_track.playback_hold().map(|hold| hold.serial);
-                    }
-                    if group_primed
-                        && client.supports(vivid_protocol::registry::AUDIO_GAIN)
-                        && let Some(audio) = presenter_audio.as_ref()
-                    {
-                        client.set_audio_gain(
-                            &audio.track,
-                            effective_audio_gain(volume_percent, muted),
-                        )?;
                     }
 
                     awaiting_keyframe = true;
@@ -1876,6 +1865,8 @@ pub fn play_in(
                         client,
                         SeekTransition {
                             path,
+                            gain: effective_audio_gain(volume_percent, muted),
+                            was_paused: timeline.is_paused(),
                             surface: &surface,
                             video: &mut video_track,
                             channel: &mut video_channel,
@@ -1896,15 +1887,6 @@ pub fn play_in(
                     )?;
                     if group_primed {
                         replacing = video_track.playback_hold().map(|hold| hold.serial);
-                    }
-                    if group_primed
-                        && client.supports(vivid_protocol::registry::AUDIO_GAIN)
-                        && let Some(audio) = presenter_audio.as_ref()
-                    {
-                        client.set_audio_gain(
-                            &audio.track,
-                            effective_audio_gain(volume_percent, muted),
-                        )?;
                     }
 
                     awaiting_keyframe = true;
@@ -2409,6 +2391,8 @@ struct SeekTransition<'a> {
     demuxer: &'a mut VideoDemuxer,
     epoch: &'a mut u32,
     target_pts: i64,
+    gain: vivid_sdk::AudioGain,
+    was_paused: bool,
     audio: SeekAudio,
     retained: &'a mut Option<retirement::AudioIdentity>,
     metadata: Option<RequestMetadata>,
@@ -2419,13 +2403,17 @@ fn seek_video_generation(
     client: &mut VividClient,
     transition: SeekTransition<'_>,
 ) -> io::Result<(Option<PresenterAudio>, bool, bool)> {
-    if client
-        .query_track(transition.video)?
+    let status = client.query_track(transition.video)?;
+    if status
         .playback_hold
+        .as_ref()
         .is_some_and(|hold| hold.recovery_required)
     {
         return retirement::replace(client, transition);
     }
+    // An exact PAUSED observation on the current binding already fenced the linked clock.
+    let paused = transition.was_paused
+        && crate::playback_ui::confirmed_paused_pts(transition.video, &status).is_some();
     let SeekTransition {
         path,
         surface,
@@ -2439,8 +2427,12 @@ fn seek_video_generation(
         recovery,
         local_audio,
         retained: _,
+        gain: _,
+        was_paused: _,
     } = transition;
-    client.pause(video)?;
+    if !paused {
+        client.pause(video)?;
+    }
     let restart_local = local_audio.is_some();
     // Stop the old local worker before opening the replacement device.
     local_audio.take();
@@ -2845,6 +2837,7 @@ fn is_seek_pre_roll(play_start_override: Option<i64>, pts_us: i64) -> bool {
 struct PausedSeekPreRoll {
     target_pts_us: i64,
     observed: bool,
+    target_input_accepted: bool,
     started_at: Instant,
     last_query: Option<Instant>,
 }
@@ -2865,9 +2858,27 @@ impl PausedSeekPreRoll {
         Self {
             target_pts_us,
             observed: false,
+            target_input_accepted: false,
             started_at: Instant::now(),
             last_query: None,
         }
+    }
+
+    fn accept_input(&mut self, pts_us: i64, dts_us: i64) {
+        // With reordered pictures, the first future PTS can precede the target in decode order.
+        let decode_time = crate::ffmpeg::packet_timestamp(dts_us, pts_us);
+        self.target_input_accepted |=
+            pts_us >= self.target_pts_us && decode_time >= self.target_pts_us;
+    }
+
+    fn awaiting_target_input(&self) -> bool {
+        !self.target_input_accepted && self.started_at.elapsed() < PLAYBACK_START_TIMEOUT
+    }
+
+    // Count the interval from receipt, so a slow status reply leaves time to deliver media.
+    // Only the presenter's qualified position can complete the seek.
+    fn observation_due(&self, now: Instant) -> bool {
+        now.duration_since(self.last_query.unwrap_or(self.started_at)) >= Duration::from_millis(100)
     }
 
     /// Decide the next step of a paused seek's pre-roll.
@@ -3788,6 +3799,25 @@ mod tests {
                 "primed seek references must not issue per-packet readiness queries"
             );
         }
+    }
+
+    #[test]
+    fn a_slow_status_reply_leaves_pre_roll_time_on_the_media_channel() {
+        let mut pre_roll = PausedSeekPreRoll::new(20_000_000);
+        assert!(pre_roll.awaiting_target_input());
+        pre_roll.accept_input(20_041_667, 19_958_333);
+        assert!(pre_roll.awaiting_target_input());
+        pre_roll.accept_input(20_000_000, i64::MIN);
+        assert!(!pre_roll.awaiting_target_input());
+        let first_query = pre_roll.started_at + Duration::from_millis(100);
+        assert!(!pre_roll.observation_due(pre_roll.started_at));
+        assert!(pre_roll.observation_due(first_query));
+
+        let reply = first_query + Duration::from_millis(400);
+        pre_roll.last_query = Some(reply);
+        assert!(!pre_roll.observation_due(reply + Duration::from_millis(99)));
+        assert!(pre_roll.observation_due(reply + Duration::from_millis(100)));
+        assert_eq!(pre_roll.step(true), PreRollStep::Deliver);
     }
 
     /// Pausing, then seeking, then holding the pause.

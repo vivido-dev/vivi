@@ -744,17 +744,8 @@ pub fn paused_position(
             return Ok(None);
         }
         let status = session.query_track(track)?;
-        if status.channel_generation == track.channel_generation()
-            && let Some(map) = &status.playback_state
-        {
-            let value = |key| map.iter().find(|(k, _)| *k == key).map(|(_, value)| value);
-            if value(3).and_then(vivid_protocol::cbor::Value::as_u64) == Some(3)
-                && value(5).and_then(vivid_protocol::cbor::Value::as_u64)
-                    == Some(u64::from(status.media_epoch))
-                && let Some(pts) = value(4).and_then(vivid_protocol::cbor::Value::as_i64)
-            {
-                return Ok(Some(pts.saturating_sub(origin_us).max(0) as u64));
-            }
+        if let Some(pts) = confirmed_paused_pts(track, &status) {
+            return Ok(Some(pts.saturating_sub(origin_us).max(0) as u64));
         }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
@@ -764,6 +755,21 @@ pub fn paused_position(
         }
         thread::sleep(Duration::from_millis(25));
     }
+}
+
+pub(crate) fn confirmed_paused_pts(
+    track: &vivid_sdk::Track,
+    status: &vivid_sdk::TrackStatus,
+) -> Option<i64> {
+    if status.channel_generation != track.channel_generation() {
+        return None;
+    }
+    let map = status.playback_state.as_ref()?;
+    let value = |key| map.iter().find(|(k, _)| *k == key).map(|(_, value)| value);
+    if value(3)?.as_u64()? != 3 || value(5)?.as_u64()? != u64::from(status.media_epoch) {
+        return None;
+    }
+    value(4)?.as_i64()
 }
 
 #[cfg(test)]
