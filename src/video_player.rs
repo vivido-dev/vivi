@@ -701,7 +701,10 @@ pub fn play_in(
     let mut media_sender = crate::media_sender::MediaSender::new()?;
     'playback: loop {
         let result = (|| -> Result<retirement::Step, Box<dyn std::error::Error>> {
-            if resume_seek.is_none() && retirement::needs_restart(client, &video_track, replacing) {
+            if resume_seek.is_none()
+                && (pending_seek_metadata.is_none() || retirement::pending(&video_track, replacing))
+                && retirement::needs_restart(client, &video_track, replacing)
+            {
                 return Err(
                     io::Error::new(io::ErrorKind::Interrupted, "native group retirement").into(),
                 );
@@ -716,12 +719,13 @@ pub fn play_in(
             let skipping = forward_seek.is_some();
             if let Some(target_pts) = forward_seek.take().or_else(|| resume_seek.take()) {
                 let from = recovery_delivery_target.unwrap_or(target_pts);
-                (presenter_audio, seek_target_primed, group_primed) = seek_video_generation(
+                let (next_audio, activation) = seek_video_generation(
                     client,
                     SeekTransition {
                         path,
                         gain: effective_audio_gain(volume_percent, muted),
                         was_paused: timeline.is_paused(),
+                        resume_ui: None,
                         surface: &surface,
                         video: &mut video_track,
                         channel: &mut video_channel,
@@ -735,12 +739,14 @@ pub fn play_in(
                         local_audio: &mut local_audio,
                     },
                 )?;
+                presenter_audio = next_audio;
+                (seek_target_primed, group_primed, started) =
+                    activation.apply(&mut timeline, ui.as_ref());
                 if group_primed {
                     replacing = video_track.playback_hold().map(|hold| hold.serial);
                 }
 
                 awaiting_keyframe = true;
-                started = false;
                 first_pts = None;
                 last_pts = None;
                 play_start_override = Some(target_pts);
@@ -816,13 +822,9 @@ pub fn play_in(
                         {
                             hold_serial = hold.serial;
                             resume_serial = hold.serial;
-                            resume_seek = Some(hold.position.map_or_else(
-                                || {
-                                    timeline_origin_us.saturating_add(
-                                        i64::try_from(timeline.current_us()).unwrap_or(i64::MAX),
-                                    )
-                                },
-                                |position| position.pts_us,
+                            resume_seek = Some(timeline.recovery_pts(
+                                timeline_origin_us,
+                                hold.position.map(|pos| pos.pts_us),
                             ));
                             break;
                         }
@@ -925,8 +927,12 @@ pub fn play_in(
                                 }
                                 Command::SeekBy(delta) => {
                                     accumulate_seek_by(&mut seek_target, current_us, delta);
+                                    break;
                                 }
-                                Command::SeekTo(target) => seek_target = Some(target),
+                                Command::SeekTo(target) => {
+                                    seek_target = Some(target);
+                                    break;
+                                }
                             }
                         }
                         let credit = paused_seek.is_some()
@@ -937,8 +943,9 @@ pub fn play_in(
                                 .unwrap_or(u32::MAX),
                             );
                         if let Some(pre_roll) = paused_seek.as_mut()
+                            && seek_target.is_none()
                             && pre_roll.observation_due(Instant::now())
-                            && !(credit && group_primed && pre_roll.awaiting_target_input())
+                            && !(group_primed && pre_roll.feeding_reference_input())
                         {
                             let status = client.query_track(&video_track)?;
                             pre_roll.last_query = Some(Instant::now());
@@ -946,7 +953,7 @@ pub fn play_in(
                                 == video_track.channel_generation()
                                 && status.media_epoch == epoch
                                 && status.last_presentation_id != 0
-                                && status.last_presented_pts_us >= pre_roll.target_pts_us;
+                                && pre_roll.accepted_picture(status.last_presented_pts_us);
                             if !pre_roll.observed
                                 && pre_roll.started_at.elapsed() >= PLAYBACK_START_TIMEOUT
                             {
@@ -975,26 +982,29 @@ pub fn play_in(
                         let target = clamp_video_seek(target, timeline_origin_us, info.last_pts_us);
                         let target_pts = timeline_origin_us
                             .saturating_add(i64::try_from(target).unwrap_or(i64::MAX));
-                        (presenter_audio, seek_target_primed, group_primed) =
-                            seek_video_generation(
-                                client,
-                                SeekTransition {
-                                    path,
-                                    gain: effective_audio_gain(volume_percent, muted),
-                                    was_paused: timeline.is_paused(),
-                                    surface: &surface,
-                                    video: &mut video_track,
-                                    channel: &mut video_channel,
-                                    demuxer: &mut demuxer,
-                                    epoch: &mut epoch,
-                                    target_pts,
-                                    metadata: pending_seek_metadata.take(),
-                                    audio: SeekAudio::Running(presenter_audio.take()),
-                                    recovery: audio_recovery.clone(),
-                                    retained: &mut retained_audio,
-                                    local_audio: &mut local_audio,
-                                },
-                            )?;
+                        let (next_audio, activation) = seek_video_generation(
+                            client,
+                            SeekTransition {
+                                path,
+                                gain: effective_audio_gain(volume_percent, muted),
+                                was_paused: timeline.is_paused(),
+                                resume_ui: Some(ui),
+                                surface: &surface,
+                                video: &mut video_track,
+                                channel: &mut video_channel,
+                                demuxer: &mut demuxer,
+                                epoch: &mut epoch,
+                                target_pts,
+                                metadata: pending_seek_metadata.take(),
+                                audio: SeekAudio::Running(presenter_audio.take()),
+                                recovery: audio_recovery.clone(),
+                                retained: &mut retained_audio,
+                                local_audio: &mut local_audio,
+                            },
+                        )?;
+                        presenter_audio = next_audio;
+                        (seek_target_primed, group_primed, started) =
+                            activation.apply(&mut timeline, Some(ui));
                         if group_primed {
                             replacing = video_track.playback_hold().map(|hold| hold.serial);
                         }
@@ -1004,14 +1014,13 @@ pub fn play_in(
                         recovery_start_pts_us = None;
                         recovery_delivery_target = Some(target_pts);
                         recovery_attempt = None;
-                        started = false;
                         first_pts = None;
                         last_pts = None;
                         play_start_override = Some(target_pts);
                         paused_seek = timeline
                             .is_paused()
                             .then(|| PausedSeekPreRoll::new(target_pts));
-                        timeline.seek(target);
+                        timeline.user_seek(target);
                         ui.set_position_us(target);
                         ui.set_message(format!("Seek {}", target / 1_000_000));
                         ui.redraw()?;
@@ -1025,11 +1034,8 @@ pub fn play_in(
                     take_video_recovery(&video_channel, &mut resume_serial, replacing)?
                 {
                     if recovery.hold_serial.is_some() {
-                        let target = recovery.presentation_pts_us.unwrap_or_else(|| {
-                            timeline_origin_us.saturating_add(
-                                i64::try_from(timeline.current_us()).unwrap_or(i64::MAX),
-                            )
-                        });
+                        let target =
+                            timeline.recovery_pts(timeline_origin_us, recovery.presentation_pts_us);
                         resume_seek = Some(target);
                         return Ok(retirement::Step::Next);
                     }
@@ -1116,7 +1122,7 @@ pub fn play_in(
                 let mut waiting_shown = false;
                 let send_result = match media_sender.wait(|| {
                 if retirement::pending(&video_track, replacing) {
-                    retirement::fence(client, &video_track, &video_channel)?;
+                    retirement::fence(client, &video_track, &video_channel, &mut pending_seek_metadata)?;
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "native group retirement"));
                 }
                 if let Some(hold) = video_track.playback_hold()
@@ -1133,8 +1139,7 @@ pub fn play_in(
                         }
                         if !hold.held && hold.recovery_required && hold.serial > resume_serial && replacing.is_none_or(|serial| hold.serial > serial) {
                             resume_serial = hold.serial;
-                            resume_seek = Some(hold.position.map_or_else(|| timeline_origin_us.saturating_add(
-                                i64::try_from(timeline.current_us()).unwrap_or(i64::MAX)), |position| position.pts_us));
+                            resume_seek = Some(timeline.recovery_pts(timeline_origin_us, hold.position.map(|pos|pos.pts_us)));
                             let metadata = seek_request_metadata()?;
                             client.advance_channel(&video_track,
                                 vivid_protocol::registry::channel_advance_reason::TIMELINE_DISCONTINUITY, &metadata)?;
@@ -1146,10 +1151,8 @@ pub fn play_in(
                     waiting_shown = true;
                     if let Some(ui) = ui.as_ref() { ui.set_message("Waiting for presenter"); ui.redraw()?; }
                 }
-                let feeding_paused_group = group_primed && paused_seek.is_some_and(|seek| {
-                    seek.awaiting_target_input() || !seek.observation_due(Instant::now())
-                });
-                let playback_poll = if (feeding_paused_group && send_started.elapsed() < Duration::from_millis(100))
+                let feeding_paused_group = group_primed && paused_seek.is_some_and(|seek| !seek.stalled());
+                let playback_poll = if feeding_paused_group
                     || (started && timeline.is_paused())
                 {
                     None
@@ -1158,6 +1161,7 @@ pub fn play_in(
                 };
                 if playback_poll == Some(PlaybackPoll::ClockStarted) {
                     let status = client.query_track(&video_track)?;
+                    readiness.received();
                     if status.playback_state.as_ref().is_some_and(|state| state.iter().any(|(key, value)| *key == 3 && value.as_u64() == Some(2))) {
                         recovery_delivery_target = None;
                         recovery_attempt = None;
@@ -1274,7 +1278,7 @@ pub fn play_in(
                     }
                 }
                 if playback_poll == Some(PlaybackPoll::OutputReady)
-                    && video_start_ready(client, &video_track, presenter_audio.as_ref())?
+                    && readiness.output_ready(client, &video_track, presenter_audio.as_ref())?
                 {
                     start_video_playback(
                         config,
@@ -1321,11 +1325,8 @@ pub fn play_in(
                     ) {
                         VideoSendFailure::Recover(recovery) => {
                             if recovery.hold_serial.is_some() {
-                                let target = recovery.presentation_pts_us.unwrap_or_else(|| {
-                                    timeline_origin_us.saturating_add(
-                                        i64::try_from(timeline.current_us()).unwrap_or(i64::MAX),
-                                    )
-                                });
+                                let target = timeline
+                                    .recovery_pts(timeline_origin_us, recovery.presentation_pts_us);
                                 resume_seek = Some(target);
                                 return Ok(retirement::Step::Next);
                             }
@@ -1422,14 +1423,12 @@ pub fn play_in(
                     cancel_presenter_audio(client, &mut presenter_audio);
                 }
 
-                let feeding_paused_group = group_primed
-                    && paused_seek.is_some_and(|seek| {
-                        seek.awaiting_target_input() || !seek.observation_due(Instant::now())
-                    });
+                let feeding_paused_group =
+                    group_primed && paused_seek.is_some_and(|seek| !seek.stalled());
                 if !started
                     && !feeding_paused_group
                     && readiness.due()
-                    && video_start_ready(client, &video_track, presenter_audio.as_ref())?
+                    && readiness.output_ready(client, &video_track, presenter_audio.as_ref())?
                 {
                     start_video_playback(
                         config,
@@ -1670,11 +1669,8 @@ pub fn play_in(
             match audio_wait_event {
                 Some(AudioWaitEvent::Recovery(recovery)) => {
                     if recovery.hold_serial.is_some() {
-                        let target = recovery.presentation_pts_us.unwrap_or_else(|| {
-                            timeline_origin_us.saturating_add(
-                                i64::try_from(timeline.current_us()).unwrap_or(i64::MAX),
-                            )
-                        });
+                        let target =
+                            timeline.recovery_pts(timeline_origin_us, recovery.presentation_pts_us);
                         resume_seek = Some(target);
                         return Ok(retirement::Step::Next);
                     }
@@ -1717,12 +1713,13 @@ pub fn play_in(
                     let target = clamp_video_seek(target, timeline_origin_us, info.last_pts_us);
                     let target_pts = timeline_origin_us
                         .saturating_add(i64::try_from(target).unwrap_or(i64::MAX));
-                    (presenter_audio, seek_target_primed, group_primed) = seek_video_generation(
+                    let (next_audio, activation) = seek_video_generation(
                         client,
                         SeekTransition {
                             path,
                             gain: effective_audio_gain(volume_percent, muted),
                             was_paused: timeline.is_paused(),
+                            resume_ui: ui.as_ref(),
                             surface: &surface,
                             video: &mut video_track,
                             channel: &mut video_channel,
@@ -1736,6 +1733,9 @@ pub fn play_in(
                             local_audio: &mut local_audio,
                         },
                     )?;
+                    presenter_audio = next_audio;
+                    (seek_target_primed, group_primed, started) =
+                        activation.apply(&mut timeline, ui.as_ref());
                     if group_primed {
                         replacing = video_track.playback_hold().map(|hold| hold.serial);
                     }
@@ -1745,14 +1745,13 @@ pub fn play_in(
                     recovery_start_pts_us = None;
                     recovery_delivery_target = Some(target_pts);
                     recovery_attempt = None;
-                    started = false;
                     first_pts = None;
                     last_pts = None;
                     play_start_override = Some(target_pts);
                     paused_seek = timeline
                         .is_paused()
                         .then(|| PausedSeekPreRoll::new(target_pts));
-                    timeline.seek(target);
+                    timeline.user_seek(target);
                     if let Some(ui) = ui.as_ref() {
                         ui.set_position_us(target);
                         ui.set_message(format!("Seek {}", target / 1_000_000));
@@ -1861,12 +1860,13 @@ pub fn play_in(
                     let target = clamp_video_seek(target, timeline_origin_us, info.last_pts_us);
                     let target_pts = timeline_origin_us
                         .saturating_add(i64::try_from(target).unwrap_or(i64::MAX));
-                    (presenter_audio, seek_target_primed, group_primed) = seek_video_generation(
+                    let (next_audio, activation) = seek_video_generation(
                         client,
                         SeekTransition {
                             path,
                             gain: effective_audio_gain(volume_percent, muted),
                             was_paused: timeline.is_paused(),
+                            resume_ui: ui.as_ref(),
                             surface: &surface,
                             video: &mut video_track,
                             channel: &mut video_channel,
@@ -1885,6 +1885,9 @@ pub fn play_in(
                             local_audio: &mut local_audio,
                         },
                     )?;
+                    presenter_audio = next_audio;
+                    (seek_target_primed, group_primed, started) =
+                        activation.apply(&mut timeline, ui.as_ref());
                     if group_primed {
                         replacing = video_track.playback_hold().map(|hold| hold.serial);
                     }
@@ -1894,14 +1897,13 @@ pub fn play_in(
                     recovery_start_pts_us = None;
                     recovery_delivery_target = Some(target_pts);
                     recovery_attempt = None;
-                    started = false;
                     first_pts = None;
                     last_pts = None;
                     play_start_override = Some(target_pts);
                     paused_seek = timeline
                         .is_paused()
                         .then(|| PausedSeekPreRoll::new(target_pts));
-                    timeline.seek(target);
+                    timeline.user_seek(target);
                     if let Some(ui) = ui.as_ref() {
                         ui.set_position_us(target);
                         ui.set_message(format!("Seek {}", target / 1_000_000));
@@ -1920,7 +1922,12 @@ pub fn play_in(
                     return Err(error);
                 }
                 // Retire the still-current video writer before cancelling a flow-blocked send.
-                retirement::fence(client, &video_track, &video_channel)?;
+                retirement::fence(
+                    client,
+                    &video_track,
+                    &video_channel,
+                    &mut pending_seek_metadata,
+                )?;
                 media_sender.cancel_pending();
                 if let Some(audio) = presenter_audio.as_ref() {
                     audio.pause.pause();
@@ -2172,10 +2179,13 @@ fn wait_for_playback_end(
             && hold.serial > observed_hold_serial
             && replacing.is_none_or(|serial| hold.serial > serial)
         {
-            return Ok(WaitOutcome::Seek(hold.position.map_or_else(
-                || timeline.current_us(),
-                |position| position.pts_us.saturating_sub(timeline_origin_us).max(0) as u64,
-            )));
+            let target = timeline.recovery_pts(
+                timeline_origin_us,
+                hold.position.map(|position| position.pts_us),
+            );
+            return Ok(WaitOutcome::Seek(
+                target.saturating_sub(timeline_origin_us).max(0) as u64,
+            ));
         }
         // Decoder EOS can be reached while its last picture and linked audio are paused.
         // Keep servicing controls; a synchronous DRAIN here would wait forever for resume.
@@ -2393,16 +2403,42 @@ struct SeekTransition<'a> {
     target_pts: i64,
     gain: vivid_sdk::AudioGain,
     was_paused: bool,
+    resume_ui: Option<&'a PlaybackUi>,
     audio: SeekAudio,
     retained: &'a mut Option<retirement::AudioIdentity>,
     metadata: Option<RequestMetadata>,
     recovery: Arc<AudioRecoveryTarget>,
     local_audio: &'a mut Option<audio_player::AudioPlayback>,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeekActivation {
+    Unbound,
+    Video,
+    LinkedPaused,
+    LinkedPlaying,
+}
+
+impl SeekActivation {
+    fn apply(self, timeline: &mut PlaybackTimeline, ui: Option<&PlaybackUi>) -> (bool, bool, bool) {
+        let playing = self == Self::LinkedPlaying;
+        if playing {
+            timeline.unpause_before_start();
+            if let Some(ui) = ui {
+                ui.set_paused(false);
+            }
+        }
+        (
+            self != Self::Unbound,
+            matches!(self, Self::LinkedPaused | Self::LinkedPlaying),
+            playing,
+        )
+    }
+}
+
 fn seek_video_generation(
     client: &mut VividClient,
     transition: SeekTransition<'_>,
-) -> io::Result<(Option<PresenterAudio>, bool, bool)> {
+) -> io::Result<(Option<PresenterAudio>, SeekActivation)> {
     let status = client.query_track(transition.video)?;
     if status
         .playback_hold
@@ -2428,7 +2464,8 @@ fn seek_video_generation(
         local_audio,
         retained: _,
         gain: _,
-        was_paused: _,
+        was_paused,
+        resume_ui,
     } = transition;
     if !paused {
         client.pause(video)?;
@@ -2454,45 +2491,78 @@ fn seek_video_generation(
         }
         _ => None,
     };
-    replace_video_channel(
+    advance_video_channel(
         client,
         video,
         channel,
-        *epoch,
-        false,
         vivid_protocol::registry::channel_advance_reason::TIMELINE_DISCONTINUITY,
         &metadata,
     )?;
-    demuxer.seek_to_us(target_pts)?;
-    let _ = recovery.take();
-    // Keep both replacement lanes empty until the seek target is frozen. An acknowledged PLAY
-    // followed by PAUSE after prebuffering can consume a full control round trip of new audio.
-    let next_audio = advanced.and_then(|audio| {
-        match open_advanced_presenter_audio_channel(client, &audio.track, *epoch) {
-            Ok(channel) => Some((audio, channel)),
-            Err(error) => {
-                client.verbose(format_args!(
-                    "presenter audio track {} could not open after seek ({error}); continuing with video",
-                    audio.track.id()
-                ));
-                let _ = client.destroy_track(&audio.track, &RequestMetadata::default());
-                None
-            }
+    client.flush(video, *epoch)?;
+    let advanced = advanced.and_then(|audio| match client.flush(&audio.track, *epoch) {
+        Ok(()) => Some(audio),
+        Err(error) => {
+            retire_unavailable_seek_audio(client, &audio.track, &error);
+            None
         }
     });
-    let target_primed = client
-        .query_surface(surface)?
+    demuxer.seek_to_us(target_pts)?;
+    let _ = recovery.take();
+
+    // After both fences, the lanes authenticate independently. Querying the unchanged video
+    // slot only reads its binding. Join every handshake before binding or starting either lane.
+    let session: &vivid_sdk::Session = client;
+    let (video_open, audio_open, surface_status) = thread::scope(|scope| -> io::Result<_> {
+        let video_open = scope.spawn(|| session.open_track_channel(video));
+        let audio_open = advanced
+            .as_ref()
+            .map(|audio| scope.spawn(|| session.open_track_channel(&audio.track)));
+        let surface_status = session.query_surface(surface);
+        let video_open = video_open
+            .join()
+            .map_err(|_| io::Error::other("video channel handshake panicked"))??;
+        let audio_open = audio_open.map(|open| {
+            open.join()
+                .unwrap_or_else(|_| Err(io::Error::other("audio channel handshake panicked")))
+        });
+        Ok((video_open, audio_open, surface_status?))
+    })?;
+    *channel = Arc::new(video_open);
+    let next_audio = advanced
+        .zip(audio_open)
+        .and_then(|(audio, opened)| match opened {
+            Ok(channel) => Some((audio, Arc::new(channel))),
+            Err(error) => {
+                retire_unavailable_seek_audio(client, &audio.track, &error);
+                None
+            }
+        });
+    let target_primed = surface_status
         .active_slots
         .iter()
         .any(|(slot, value)| *slot == SLOT_VIDEO && value.as_u64() == Some(video.id()));
-    let group_primed = target_primed && next_audio.is_some();
-    if target_primed {
+    let activation = if target_primed {
         if let Some((audio, _)) = &next_audio {
-            prime_linked_seek(client, surface, video, Some(&audio.track), target_pts)?;
+            let resumed = prime_linked_seek(
+                client,
+                surface,
+                video,
+                Some(&audio.track),
+                target_pts,
+                if was_paused { resume_ui } else { None },
+            )?;
+            if resumed {
+                SeekActivation::LinkedPlaying
+            } else {
+                SeekActivation::LinkedPaused
+            }
         } else {
             prime_video_seek(client, video, target_pts)?;
+            SeekActivation::Video
         }
-    }
+    } else {
+        SeekActivation::Unbound
+    };
     let audio = next_audio.map(|(audio, channel)| {
         spawn_presenter_audio(
             audio.track,
@@ -2508,7 +2578,7 @@ fn seek_video_generation(
     if restart_local && crate::client::local_audio_allowed() {
         *local_audio = Some(audio_player::prepare_video(path, Some(target_pts))?);
     }
-    Ok((audio, target_primed, group_primed))
+    Ok((audio, activation))
 }
 
 fn advance_presenter_audio_for_seek(
@@ -2591,13 +2661,12 @@ fn advance_drained_presenter_audio_for_seek(
     }
 }
 
-fn open_advanced_presenter_audio_channel(
-    client: &mut vivid_sdk::Session,
-    track: &Track,
-    epoch: u32,
-) -> io::Result<Arc<TrackChannel>> {
-    client.flush(track, epoch)?;
-    client.open_track_channel(track).map(Arc::new)
+fn retire_unavailable_seek_audio(client: &mut VividClient, track: &Track, error: &io::Error) {
+    client.verbose(format_args!(
+        "presenter audio track {} could not open after seek ({error}); continuing with video",
+        track.id()
+    ));
+    let _ = client.destroy_track(track, &RequestMetadata::default());
 }
 
 fn stream_audio(
@@ -2838,7 +2907,9 @@ struct PausedSeekPreRoll {
     target_pts_us: i64,
     observed: bool,
     target_input_accepted: bool,
+    highest_input_pts: i64,
     started_at: Instant,
+    last_input: Instant,
     last_query: Option<Instant>,
 }
 
@@ -2855,16 +2926,21 @@ enum PreRollStep {
 
 impl PausedSeekPreRoll {
     fn new(target_pts_us: i64) -> Self {
+        let started_at = Instant::now();
         Self {
             target_pts_us,
             observed: false,
             target_input_accepted: false,
-            started_at: Instant::now(),
+            highest_input_pts: i64::MIN,
+            started_at,
+            last_input: started_at,
             last_query: None,
         }
     }
 
     fn accept_input(&mut self, pts_us: i64, dts_us: i64) {
+        self.last_input = Instant::now();
+        self.highest_input_pts = self.highest_input_pts.max(pts_us);
         // With reordered pictures, the first future PTS can precede the target in decode order.
         let decode_time = crate::ffmpeg::packet_timestamp(dts_us, pts_us);
         self.target_input_accepted |=
@@ -2873,6 +2949,21 @@ impl PausedSeekPreRoll {
 
     fn awaiting_target_input(&self) -> bool {
         !self.target_input_accepted && self.started_at.elapsed() < PLAYBACK_START_TIMEOUT
+    }
+
+    // Credit is replenished asynchronously. A temporarily full window while decoding an
+    // earlier keyframe cannot produce the target picture. Leave the coordinator free to send
+    // newly credited references, but still check presenter state if progress actually stalls.
+    fn feeding_reference_input(&self) -> bool {
+        self.awaiting_target_input() && !self.stalled()
+    }
+
+    fn stalled(&self) -> bool {
+        self.last_input.elapsed() >= SEEK_OUTPUT_GRACE
+    }
+
+    fn accepted_picture(&self, presented_pts: i64) -> bool {
+        (self.target_pts_us..=self.highest_input_pts).contains(&presented_pts)
     }
 
     // Count the interval from receipt, so a slow status reply leaves time to deliver media.
@@ -2956,6 +3047,22 @@ enum PlaybackPoll {
 }
 
 impl ReadinessPoll {
+    fn received(&mut self) {
+        self.last = Some(Instant::now());
+    }
+
+    // Leave room to deliver newly credited decoder input following a slow reply.
+    fn output_ready(
+        &mut self,
+        client: &VividClient,
+        video: &Track,
+        audio: Option<&PresenterAudio>,
+    ) -> io::Result<bool> {
+        let ready = video_start_ready(client, video, audio)?;
+        self.received();
+        Ok(ready)
+    }
+
     fn playback_due(&mut self, started: bool, recovering: bool) -> Option<PlaybackPoll> {
         // A seek sets its recovery target before PLAY is admitted. Querying clock start at
         // that point would consume every polling opportunity needed to admit PLAY itself.
@@ -3007,7 +3114,8 @@ fn prime_linked_seek(
     video: &Track,
     audio: Option<&Track>,
     target_pts: i64,
-) -> io::Result<()> {
+    resume_ui: Option<&PlaybackUi>,
+) -> io::Result<bool> {
     let mut bindings = vec![SlotBinding {
         slot: SLOT_VIDEO,
         track_id: video.id(),
@@ -3031,7 +3139,18 @@ fn prime_linked_seek(
         AUDIO_PREBUFFER_US,
         MAXIMUM_LATENCY_US,
     )?;
-    client.pause(video)
+    // Both lanes are still empty. If resume is the next queued user action, this acknowledged
+    // PLAY already describes exactly the linked group and target that should start on prebuffer.
+    // Leave device recovery and all preceding commands to the normal coordinator.
+    if video
+        .playback_hold()
+        .is_none_or(|hold| !hold.held && !hold.recovery_required)
+        && resume_ui.is_some_and(PlaybackUi::take_queued_toggle)
+    {
+        return Ok(true);
+    }
+    client.pause(video)?;
+    Ok(false)
 }
 
 /// Publish the exact seek target to the presenter before decoder pre-roll, without starting time.
@@ -3285,13 +3404,24 @@ fn cancel_presenter_audio(client: &mut VividClient, presenter_audio: &mut Option
     let Some(audio) = presenter_audio.take() else {
         return;
     };
+    let failed = audio.progress.snapshot().failed && !crate::ffmpeg::native_io_cancelled();
     audio.pause.stop(&audio.stop);
     let _ = audio.channel.close();
-    if audio.worker.join().is_err() {
-        client.verbose(format_args!(
+    match audio.worker.join() {
+        Err(_) => client.verbose(format_args!(
             "presenter audio track {} worker panicked while stopping",
             audio.track.id()
-        ));
+        )),
+        Ok(AudioOutcome {
+            error: Some(error), ..
+        }) if failed => {
+            client.verbose(format_args!(
+                "presenter audio track {} worker failed with {:?}",
+                audio.track.id(),
+                error.kind()
+            ));
+        }
+        Ok(_) => {}
     }
     if let Err(error) = client.destroy_track(&audio.track, &RequestMetadata::default()) {
         client.verbose(format_args!(
@@ -3350,6 +3480,20 @@ fn apply_video_recovery(
     Ok(())
 }
 
+fn advance_video_channel(
+    client: &mut vivid_sdk::Session,
+    track: &Track,
+    channel: &TrackChannel,
+    reason: u64,
+    metadata: &RequestMetadata,
+) -> io::Result<()> {
+    if channel.generation() == track.channel_generation() {
+        client.advance_channel(track, reason, metadata)?;
+    }
+    let _ = channel.close();
+    Ok(())
+}
+
 fn replace_video_channel(
     client: &mut vivid_sdk::Session,
     video_track: &Track,
@@ -3367,10 +3511,7 @@ fn replace_video_channel(
             // lets such a record close that current channel and lose the whole track.
             RecoveryControl::Pause => client.pause(video_track)?,
             RecoveryControl::Advance => {
-                if video_channel.generation() == video_track.channel_generation() {
-                    client.advance_channel(video_track, reason, metadata)?;
-                }
-                let _ = video_channel.close();
+                advance_video_channel(client, video_track, video_channel, reason, metadata)?;
             }
             RecoveryControl::Flush => client.flush(video_track, epoch)?,
             RecoveryControl::Open => {
@@ -3836,6 +3977,11 @@ mod tests {
             assert_eq!(pre_roll.step(true), PreRollStep::Deliver);
         }
         assert_eq!(pre_roll.target_pts_us, TARGET);
+        pre_roll.accept_input(TARGET - 20_000, TARGET - 20_000);
+        assert!(!pre_roll.accepted_picture(TARGET));
+        pre_roll.accept_input(TARGET, TARGET);
+        assert!(!pre_roll.accepted_picture(TARGET + 1_000_000));
+        assert!(pre_roll.accepted_picture(TARGET));
         pre_roll.observed = true;
         assert_eq!(pre_roll.step(true), PreRollStep::Done);
     }
@@ -4271,8 +4417,8 @@ mod tests {
             session
                 .advance_channel(&track, 1, &RequestMetadata::default())
                 .unwrap();
-            let replacement =
-                open_advanced_presenter_audio_channel(&mut session, &track, epoch).unwrap();
+            session.flush(&track, epoch).unwrap();
+            let replacement = Arc::new(session.open_track_channel(&track).unwrap());
             let retired = std::mem::replace(&mut channel, replacement);
             retired.close().unwrap();
             drop(retired);

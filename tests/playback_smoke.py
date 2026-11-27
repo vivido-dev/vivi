@@ -57,16 +57,21 @@ def main():
             return None
         return max(video, key=lambda t: t["track_id"]), max(audio, key=lambda t: t["track_id"])
 
-    def wait_for(predicate, phase="playback transition"):
+    def wait_for(predicate, phase="playback transition", started=None):
         seconds = args.transition_timeout
-        deadline = time.monotonic() + seconds
+        deadline = (time.monotonic() if started is None else started) + seconds
         while True:
             state = tracks()
-            if state is not None and predicate(*state):
-                return state
             if time.monotonic() >= deadline:
                 raise RuntimeError(f"{phase} timed out after {seconds}s, tracks={last_tracks}")
+            if state is not None and predicate(*state):
+                return state
             time.sleep(0.05)
+
+    def trace(phase):
+        if args.trace_control:
+            print(json.dumps({"phase": phase, "monotonic_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC)}),
+                  flush=True)
 
     initial = wait_for(lambda v, a: a["playback"]["paused"] is not None)
     if args.resume_during_advance:
@@ -76,6 +81,7 @@ def main():
         video_gen = old_video["channel_generation"]
         audio_gen = old_audio["channel_generation"]
         target_us = targets[0] * 1_000_000
+        trace("interrupted_seek_start")
         command("typing", f"g{targets[0]}")
         command("key", "Enter")
         deadline = time.monotonic() + args.transition_timeout
@@ -94,15 +100,17 @@ def main():
         else:
             raise RuntimeError("seek never exposed a replacement generation")
         resume_started = time.monotonic()
+        trace("interrupted_resume")
         edge = [(kind, epoch, generation, pts) for kind, _, epoch, generation, pts, _, _ in last_tracks]
         command("typing", " ")
         resumed_video, resumed_audio = wait_for(
             lambda v, a: v["channel_generation"] > video_gen
             and a["channel_generation"] > audio_gen and a["playback"]["paused"] is False
             and (v["last_presented_pts_us"] or 0) > target_us + args.frame_us,
-            "resume during seek",
+            "resume during seek", resume_started,
         )
         resume_ms = round((time.monotonic() - resume_started) * 1000, 1)
+        trace("interrupted_resume_shown")
         first = resumed_video["last_presented_pts_us"]
         wait_for(lambda v, a: a["playback"]["paused"] is False and
                  (v["last_presented_pts_us"] or 0) >= first + 500_000, "continued seek playback")
@@ -113,17 +121,34 @@ def main():
     if args.paused_eof_pts_us is not None:
         if not initial[1]["playback"]["paused"]:
             command("typing", " ")
-        wait_for(lambda v, a: a["playback"]["paused"] is True)
+        old_video, old_audio = wait_for(lambda v, a: a["playback"]["paused"] is True)
+        eof_start = time.monotonic()
+        trace("paused_eof_start")
         command("typing", "g999999")
         command("key", "Enter")
-        wait_for(lambda v, a: v["last_presented_pts_us"] == args.paused_eof_pts_us)
+        eof_video, eof_audio = wait_for(
+            lambda v, a: v["channel_generation"] > old_video["channel_generation"]
+            and a["channel_generation"] > old_audio["channel_generation"] and v["last_presentation_id"] > 0
+            and v["last_presented_pts_us"] == args.paused_eof_pts_us and a["playback"]["paused"] is True
+            and abs(a["playback"]["clock_pts_us"] - args.paused_eof_pts_us) < args.frame_us, "paused EOF", eof_start)
+        trace("paused_eof_shown")
         time.sleep(0.3)
+        still_video, still_audio = tracks()
+        assert still_video["last_presented_pts_us"] == eof_video["last_presented_pts_us"]
+        assert still_audio["playback"]["clock_pts_us"] == eof_audio["playback"]["clock_pts_us"]
+        back_start = time.monotonic()
+        trace("paused_eof_back")
         command("typing", f"g{targets[0]}")
         command("key", "Enter")
-        wait_for(lambda v, a: v["last_presented_pts_us"] is not None
+        wait_for(lambda v, a: v["channel_generation"] > eof_video["channel_generation"]
+                 and a["channel_generation"] > eof_audio["channel_generation"] and v["last_presentation_id"] > 0
+                 and v["last_presented_pts_us"] is not None
                  and targets[0] * 1_000_000 <= v["last_presented_pts_us"]
                  <= targets[0] * 1_000_000 + args.frame_us
-                 and a["playback"]["paused"] is True)
+                 and a["playback"]["paused"] is True
+                 and abs(a["playback"]["clock_pts_us"] - targets[0] * 1_000_000) < args.frame_us,
+                 "paused seek back from EOF", back_start)
+        trace("paused_eof_back_shown")
         print(json.dumps({"paused_eof_then_seek": "passed"}), flush=True)
         initial = tracks()
     if initial[1]["playback"]["paused"]:
@@ -156,7 +181,7 @@ def main():
                 <= target * 1_000_000 + args.frame_us
                 and a["playback"]["paused"] is True
                 and abs(a["playback"]["clock_pts_us"] - target * 1_000_000) < args.frame_us,
-                "paused seek to requested frame",
+                "paused seek to requested frame", started,
             )
             if args.trace_control:
                 timings["seek_end_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)

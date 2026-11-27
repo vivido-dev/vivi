@@ -581,11 +581,27 @@ fn replacement_advances_each_members_own_media_epoch() {
             & vivid_protocol::track::MILESTONE_CLOCK_STARTED
             != 0
     });
+    let mut metadata = None;
+    retirement::fence(&mut client, &video, &channel, &mut metadata).unwrap();
+    let group = metadata.as_ref().unwrap().causation_id.unwrap();
+    let fenced_generation = video.channel_generation();
+    retirement::fence(&mut client, &video, &channel, &mut metadata).unwrap();
+    assert_eq!(video.channel_generation(), fenced_generation);
+    assert_eq!(metadata.as_ref().unwrap().causation_id, Some(group));
+    let sources = presenter
+        .inspect_projection_snapshot_with_viewports(&[1].into(), &Default::default())
+        .sources;
+    assert_eq!(sources.len(), 2);
+    assert!(
+        sources
+            .iter()
+            .any(|source| source.key.track == video.id() && source.causation_id == Some(group))
+    );
     drop(host);
     let mut replacement = NativeVectorHost::attach_replacement(presenter.clone(), "").unwrap();
     replacement.set_visible(1, true).unwrap();
     let mut epoch = 5;
-    let (mut next, _, _) = seek_video_generation(
+    let (mut next, _) = seek_video_generation(
         &mut client,
         SeekTransition {
             path: &path,
@@ -597,9 +613,10 @@ fn replacement_advances_each_members_own_media_epoch() {
             target_pts: 0,
             gain: vivid_sdk::AudioGain::UNITY,
             was_paused: false,
+            resume_ui: None,
             audio: SeekAudio::Running(Some(audio)),
             retained: &mut retained,
-            metadata: None,
+            metadata,
             recovery,
             local_audio: &mut None,
         },

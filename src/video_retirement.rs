@@ -61,13 +61,21 @@ pub(super) fn fence(
     client: &mut VividClient,
     video: &Track,
     channel: &TrackChannel,
+    pending: &mut Option<RequestMetadata>,
 ) -> io::Result<()> {
     let status = client.query_track(video)?;
     if status.lifecycle != 6 && channel.generation() == video.channel_generation() {
+        // A blocked writer has to retire before detach completes. Its advance and the later
+        // linked audio advance are halves of the same producer transaction, even when the
+        // foreground bridge is replaced in between.
+        let metadata = match pending {
+            Some(metadata) => metadata,
+            None => pending.insert(seek_request_metadata()?),
+        };
         client.advance_channel(
             video,
             vivid_protocol::registry::channel_advance_reason::TIMELINE_DISCONTINUITY,
-            &RequestMetadata::default(),
+            metadata,
         )?;
     }
     Ok(())
@@ -166,7 +174,7 @@ pub(super) fn wait(
                 }
             }
             if let Some(target) = seek {
-                timeline.seek(target);
+                timeline.user_seek(target);
             }
             ui.set_position_us(timeline.current_us());
             ui.set_message("Waiting for media recovery");
@@ -175,16 +183,7 @@ pub(super) fn wait(
         if !hold.held {
             return Ok(Some(Resume {
                 target: seek.map_or_else(
-                    || {
-                        hold.position.map_or_else(
-                            || {
-                                origin.saturating_add(
-                                    i64::try_from(timeline.current_us()).unwrap_or(i64::MAX),
-                                )
-                            },
-                            |position| position.pts_us,
-                        )
-                    },
+                    || timeline.recovery_pts(origin, hold.position.map(|pos| pos.pts_us)),
                     |target| origin.saturating_add(i64::try_from(target).unwrap_or(i64::MAX)),
                 ),
                 geometry,
@@ -228,7 +227,7 @@ fn retire(
 pub(super) fn replace(
     client: &mut VividClient,
     transition: SeekTransition<'_>,
-) -> io::Result<(Option<PresenterAudio>, bool, bool)> {
+) -> io::Result<(Option<PresenterAudio>, SeekActivation)> {
     let SeekTransition {
         path,
         surface,
@@ -244,6 +243,7 @@ pub(super) fn replace(
         retained,
         gain,
         was_paused: _,
+        resume_ui: _,
     } = transition;
     let metadata = metadata.map_or_else(seek_request_metadata, Ok)?;
     let restart_local = local_audio.take().is_some();
@@ -295,6 +295,7 @@ pub(super) fn replace(
         video,
         retained.as_ref().map(|audio| &audio.track),
         target_pts,
+        None,
     )?;
     *channel = next_video;
     demuxer.seek_to_us(target_pts)?;
@@ -324,7 +325,7 @@ pub(super) fn replace(
     if restart_local && crate::client::local_audio_allowed() {
         *local_audio = Some(audio_player::prepare_video(path, Some(target_pts))?);
     }
-    Ok((audio, true, true))
+    Ok((audio, SeekActivation::LinkedPaused))
 }
 
 #[cfg(test)]

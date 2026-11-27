@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import tempfile
 import time
@@ -167,6 +168,14 @@ async def run(args):
                     if key.startswith("VIVID_") and value:
                         message = message.replace(value, "<redacted>")
                 counters["producer_error"] = message[:512]
+                if args.trace_control:
+                    # Record the worker's error class or transition stage, never peer error bodies.
+                    failure = re.fullmatch(r"vivi: presenter audio track [0-9]+ worker failed with ([A-Za-z]+)", message)
+                    stage = re.match(r"vivi: presenter audio track [0-9]+ could not (advance|open) (?:after|for) seek", message)
+                    if failure or stage:
+                        key = "worker_" + failure[1] if failure else "seek_" + stage[1]
+                        failures = counters.setdefault("audio_failures", {})
+                        failures[key] = failures.get(key, 0) + 1
 
     process = None
     with tempfile.TemporaryDirectory(prefix="vivi-delay-", dir="/tmp") as temp:
@@ -190,7 +199,7 @@ async def run(args):
             if "VIVID_ENDPOINT_CONTROL" not in environment:
                 raise ValueError("launch this fixture inside its dedicated presenter pane")
             process = await asyncio.create_subprocess_exec(
-                args.vivi, "--fullscreen", args.media, env=environment, stderr=asyncio.subprocess.PIPE,
+                args.vivi, *(["--verbose"] if args.trace_control else []), "--fullscreen", args.media, env=environment, stderr=asyncio.subprocess.PIPE,
             )
             error_task = asyncio.create_task(errors(process.stderr))
             loop = asyncio.get_running_loop()
@@ -198,6 +207,8 @@ async def run(args):
             try:
                 counters["producer_exit"] = await process.wait()
                 await error_task
+                if counters["producer_exit"] == 0:
+                    counters.pop("producer_error", None)
                 return counters["producer_exit"]
             finally:
                 loop.remove_signal_handler(signal.SIGTERM)

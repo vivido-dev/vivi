@@ -67,6 +67,7 @@ impl Status {
 #[derive(Debug, Clone)]
 pub struct PlaybackTimeline {
     held: bool,
+    paused_seek_us: Option<u64>,
     position_us: u64,
     started_at: Option<Instant>,
     paused: bool,
@@ -76,6 +77,7 @@ impl PlaybackTimeline {
     pub fn new(position_us: u64) -> Self {
         Self {
             held: false,
+            paused_seek_us: None,
             position_us,
             started_at: None,
             paused: false,
@@ -108,12 +110,14 @@ impl PlaybackTimeline {
     }
 
     pub fn resume(&mut self) -> u64 {
+        self.paused_seek_us = None;
         self.paused = false;
         self.started_at = (!self.held).then(Instant::now);
         self.position_us
     }
 
     pub fn unpause_before_start(&mut self) {
+        self.paused_seek_us = None;
         self.paused = false;
     }
 
@@ -122,13 +126,28 @@ impl PlaybackTimeline {
         self.started_at = None;
     }
 
+    /// Keep the requested video PTS while user pause remains in effect. A linked physical
+    /// audio clock may freeze between adjacent pictures.
+    pub fn user_seek(&mut self, position_us: u64) {
+        self.seek(position_us);
+        self.paused_seek_us = self.paused.then_some(position_us);
+    }
+
+    pub fn recovery_pts(&self, origin: i64, physical: Option<i64>) -> i64 {
+        let absolute = |elapsed| origin.saturating_add(i64::try_from(elapsed).unwrap_or(i64::MAX));
+        self.paused_seek_us
+            .map(absolute)
+            .or(physical)
+            .unwrap_or_else(|| absolute(self.current_us()))
+    }
+
     pub fn hold(&mut self, held: bool, position_us: Option<u64>) {
         if held && !self.held {
             self.position_us = self.current_us();
             self.started_at = None;
         }
         self.held = held;
-        if let Some(position) = position_us {
+        if let Some(position) = self.paused_seek_us.or(position_us) {
             self.position_us = position;
             self.started_at = None;
         }
@@ -363,6 +382,21 @@ impl PlaybackUi {
 
     pub fn try_command(&self) -> Option<Command> {
         self.commands.pop()
+    }
+
+    /// Consume a resume during a paused seek only when it is the next user action.
+    pub fn take_queued_toggle(&self) -> bool {
+        if self.commands.quit.load(Ordering::SeqCst) {
+            return false;
+        }
+        let mut pending = self
+            .commands
+            .pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        pending
+            .pop_front_if(|command| matches!(command, Command::TogglePause))
+            .is_some()
     }
 
     pub fn defer_command(&self, command: Command) {
@@ -777,6 +811,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queued_resume_preserves_other_commands_and_quit_priority() {
+        let input = PaneInput::idle();
+        let ui = PlaybackUi::pane(&input, None);
+        input.commands.push(Command::SeekTo(5));
+        input.commands.push(Command::TogglePause);
+        input.commands.push(Command::TogglePause);
+        assert!(!ui.take_queued_toggle());
+        assert_eq!(ui.try_command(), Some(Command::SeekTo(5)));
+        assert!(ui.take_queued_toggle());
+        input.commands.quit.store(true, Ordering::SeqCst);
+        assert!(!ui.take_queued_toggle());
+        assert_eq!(ui.try_command(), Some(Command::Quit));
+        assert_eq!(input.commands.pending.lock().unwrap().len(), 1);
+    }
+
+    #[test]
     fn pane_input_maps_visibility_and_quits_at_end_of_input() {
         let queue = CommandQueue::default();
         let visible = AtomicBool::new(true);
@@ -897,6 +947,22 @@ mod tests {
         assert_eq!(timeline.current_us(), 7_000_000);
         assert_eq!(timeline.resume(), 7_000_000);
         assert!(!timeline.is_paused());
+    }
+
+    #[test]
+    fn paused_seek_restores_the_requested_picture_across_a_hardware_clock_refinement() {
+        let mut timeline = PlaybackTimeline::new(0);
+        timeline.pause();
+        timeline.user_seek(20_000_000);
+        timeline.hold(true, Some(20_004_666));
+        assert_eq!(timeline.current_us(), 20_000_000);
+        assert_eq!(timeline.recovery_pts(-7_000, Some(19_997_666)), 19_993_000);
+        timeline.unpause_before_start();
+        assert_eq!(timeline.recovery_pts(-7_000, Some(19_997_666)), 19_997_666);
+        timeline.pause();
+        timeline.user_seek(1_000_000);
+        timeline.resume();
+        assert_eq!(timeline.recovery_pts(0, Some(1_200_000)), 1_200_000);
     }
 
     #[test]
