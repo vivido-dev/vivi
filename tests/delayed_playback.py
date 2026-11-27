@@ -89,6 +89,21 @@ def measure(args, rtt):
             result["passed"] = True
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             result.update(passed=False, error=str(exc))
+            if args.trace_control and socket and window and host.poll() is None:
+                try:
+                    batch = json.loads(msg("vivid", "trace", "--category", "lifecycle", "--tail",
+                                           "--limit", "128", "--window-id", window))
+                    losses = []
+                    for event in batch["events"]:
+                        if event["event"] == "track_lost":
+                            state = event["data"]
+                            failure = state["failure"]
+                            losses.append({"track": event["track"], "generation": state["channel_generation"],
+                                           "kind": failure["kind"], "io_kind": failure["io_kind"],
+                                           "error_code": failure["error_code"]})
+                    result["track_losses"] = losses
+                except (KeyError, ValueError, OSError, subprocess.SubprocessError):
+                    pass
         finally:
             if socket and host.poll() is None:
                 if window:

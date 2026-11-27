@@ -57,6 +57,12 @@ def main():
             return None
         return max(video, key=lambda t: t["track_id"]), max(audio, key=lambda t: t["track_id"])
 
+    def current_pair(phase):
+        state = tracks()
+        if state is None:
+            raise RuntimeError(f"linked tracks disappeared {phase}, tracks={last_tracks}")
+        return state
+
     def wait_for(predicate, phase="playback transition", started=None):
         seconds = args.transition_timeout
         deadline = (time.monotonic() if started is None else started) + seconds
@@ -117,7 +123,7 @@ def main():
         print(json.dumps({"resume_during_advance": "passed", "before": [video_gen, audio_gen], "edge": edge,
                           "after": [resumed_video["channel_generation"], resumed_audio["channel_generation"]],
                           "resumed_pts_us": first, "resume_ms": resume_ms}), flush=True)
-        initial = tracks()
+        initial = current_pair("after seek recovery")
     if args.paused_eof_pts_us is not None:
         if not initial[1]["playback"]["paused"]:
             command("typing", " ")
@@ -133,7 +139,7 @@ def main():
             and abs(a["playback"]["clock_pts_us"] - args.paused_eof_pts_us) < args.frame_us, "paused EOF", eof_start)
         trace("paused_eof_shown")
         time.sleep(0.3)
-        still_video, still_audio = tracks()
+        still_video, still_audio = current_pair("while the target was paused")
         assert still_video["last_presented_pts_us"] == eof_video["last_presented_pts_us"]
         assert still_audio["playback"]["clock_pts_us"] == eof_audio["playback"]["clock_pts_us"]
         back_start = time.monotonic()
@@ -150,7 +156,7 @@ def main():
                  "paused seek back from EOF", back_start)
         trace("paused_eof_back_shown")
         print(json.dumps({"paused_eof_then_seek": "passed"}), flush=True)
-        initial = tracks()
+        initial = current_pair("after seek recovery")
     if initial[1]["playback"]["paused"]:
         command("typing", " ")
     offsets = []
@@ -160,7 +166,7 @@ def main():
         video, audio = wait_for(lambda v, a: a["playback"]["paused"] is True)
         frozen = audio["playback"]["clock_pts_us"]
         time.sleep(0.2)
-        _, still = tracks()
+        _, still = current_pair("while playback was paused")
         assert still["playback"]["clock_pts_us"] == frozen, "paused audio clock moved"
         latency_ms = None
         timings = {}
@@ -194,14 +200,14 @@ def main():
                                video_epoch=video["media_epoch"], audio_epoch=audio["media_epoch"],
                                presentation_id=video["last_presentation_id"])
             time.sleep(0.2)
-            still_video, still_audio = tracks()
+            still_video, still_audio = current_pair("while the target was paused")
             assert still_video["last_presented_pts_us"] == frame, "paused target picture advanced"
             assert still_audio["playback"]["clock_pts_us"] == clock, "paused target clock advanced"
         before = video["last_presented_pts_us"]
         command("typing", " ")
         wait_for(lambda v, a: a["playback"]["paused"] is False and v["last_presented_pts_us"] > before)
         time.sleep(0.4)
-        video, audio = tracks()
+        video, audio = current_pair("after playback resumed")
         offset = audio["playback"]["clock_pts_us"] - video["last_presented_pts_us"]
         offsets.append(offset)
         assert abs(offset) <= 80_000, f"A/V offset exceeded 80 ms: {offset}"
