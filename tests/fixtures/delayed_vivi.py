@@ -17,7 +17,7 @@ CHUNK = 4096
 QUEUE = 32
 BYTES_PER_SECOND = 4 * 1024 * 1024
 CLASSES = ("CONTROL", "INTERACTIVE", "REALTIME", "BULK")
-DEMUX_FAULTS = ("audio-reopen", "audio-seek", "video-read")
+DEMUX_FAULTS = ("audio-reopen", "audio-seek", "video-read", "video-seek")
 # Control-record types or dedicated endpoint names, in a paused linked seek.
 SEEK_PHASES = {
     "advance-audio": (0x0128, 1), "advance-video": (0x0128, 2),
@@ -81,6 +81,23 @@ def prepare_demux_fault(mode, source, directory):
             return {"kind": mode}
 
         return media, withdraw
+
+    if mode == "video-seek":
+        # A finite concat input without a segment duration allows sequential inspection
+        # and playback, but av_seek_frame rejects the nonzero target on the open context.
+        segment = directory / "segment"
+        segment.symlink_to(source.resolve())
+        media.write_text("ffconcat version 1.0\nfile segment\n")
+        replacement = directory / "replacement"
+        replacement.symlink_to(source.resolve())
+
+        def restore_seekable_source():
+            # Any replacement worker opens the ordinary clip. Only existing contexts
+            # retain the non-seekable playlist when the seek resumes after audio FLUSH.
+            replacement.replace(media)
+            return {"kind": mode, "format": "concat", "declared_segment_duration": False}
+
+        return media, restore_seekable_source
 
     # The smoke driver seeks to 20 seconds. Shorten only a new copy inside the key packet
     # that the H.264 demuxer needs for that seek, after Vivi has inspected the intact source.
@@ -376,6 +393,7 @@ async def run(args):
                 except (OSError, KeyError, ValueError, subprocess.SubprocessError):
                     counters["source_setup_error"] = {
                         "video-read": "video-read needs ffprobe and a seekable H.264 clip covering 20 seconds",
+                        "video-seek": "could not prepare the private FFmpeg concat input",
                         "audio-seek": "audio-seek needs /dev/fd, ffmpeg and a clip with Opus audio",
                         "audio-reopen": "could not prepare the private audio source",
                     }[args.demux_fault]

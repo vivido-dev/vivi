@@ -173,7 +173,7 @@ def measure(args, rtt):
                 if transport.get("source_setup_error"):
                     result.update(passed=False, error=transport["source_setup_error"])
                 control_lost = args.disconnect_seek and phase not in ("open-audio", "open-video")
-                video_lost = args.demux_fault == "video-read" or (phase == "open-video" and args.disconnect_retry)
+                video_lost = args.demux_fault in ("video-read", "video-seek") or (phase == "open-video" and args.disconnect_retry)
                 expected_exit = int(bool(control_lost or video_lost))
                 if result.get("passed") and (transport["refused_connections"] or transport["producer_exit"] != expected_exit):
                     result.update(passed=False, error="relay refused a connection or producer exit status was unexpected")
@@ -185,6 +185,11 @@ def measure(args, rtt):
                         result.update(passed=False, error="source fault did not run or relay failed to drain")
                     elif args.demux_fault == "audio-seek" and transport.get("audio_failures") != {"worker_NotSeekable": 1}:
                         result.update(passed=False, error="expected one NotSeekable error from the replacement audio worker")
+                    elif args.demux_fault == "video-seek" and (
+                        transport.get("producer_error") != "vivi: could not seek media on a non-seekable input"
+                        or transport.get("audio_failures")
+                    ):
+                        result.update(passed=False, error="expected the active video seek to fail with NotSeekable")
                     elif args.demux_fault == "audio-reopen" and transport.get("audio_failures") not in (
                         {"worker_Other": 1}, {"worker_NotFound": 1},
                     ):
@@ -225,7 +230,7 @@ if __name__ == "__main__":
     phase.add_argument("--resource-check", action="store_true",
                        help="on macOS, count live workers and descriptors after alternating media lane losses")
     phase.add_argument("--demux-fault", choices=DEMUX_FAULTS,
-                       help="withdraw audio, reopen Opus on a non-seekable pipe, or truncate H.264 pre-roll")
+                       help="exercise a failed audio reopen, a non-seekable audio or video input, or truncated H.264 pre-roll")
     cli.add_argument("--disconnect-retry", action="store_true", help="also disconnect the replacement lane's retry")
     cli.add_argument("--after-accept", action="store_true", help="disconnect after the presenter accepts the new lane")
     cli.add_argument("--peer-media", type=lambda value: Path(value).resolve(),

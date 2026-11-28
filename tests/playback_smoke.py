@@ -36,7 +36,7 @@ def main():
     parser.add_argument("--presenter-pid", type=int, help="private headless presenter started by the fixture")
     parser.add_argument("--seek-gate-dir", type=Path, help="private directory of the one-shot seek relay")
     parser.add_argument("--disconnect-seek", help="selected disconnect phase of the isolated relay")
-    parser.add_argument("--demux-fault", choices=("audio-reopen", "audio-seek", "video-read"),
+    parser.add_argument("--demux-fault", choices=("audio-reopen", "audio-seek", "video-read", "video-seek"),
                         help="observe the source failure injected by the private seek relay")
     parser.add_argument("--disconnect-retry", action="store_true")
     parser.add_argument("--peer-window", help="second window whose linked tracks must progress during the hold")
@@ -326,7 +326,7 @@ def main():
             assert after["bindings"] == current["bindings"]
             peer["peer"].update(after_cleanup=after, continued=peer_second(after))
             fault = {"demux_fault": args.demux_fault} if args.demux_fault else {"disconnect_seek": args.disconnect_seek}
-            print(json.dumps({**fault, "edge": edge, "elapsed_ms": elapsed_ms,
+            print(json.dumps({**fault, "edge": edge, "target_us": target_us, "elapsed_ms": elapsed_ms,
                               "original_bindings": [binding(old_video), binding(old_audio)], **outcome, **peer}), flush=True)
             return
         resumed_video, resumed_audio = wait_for(

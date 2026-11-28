@@ -197,7 +197,14 @@ In one H.264/AAC link-loss run the untouched peer's video stopped at 23.292 s wh
 audio advanced to 39.413 s. Two native repeats passed both rounds. The mux reattachment fixture
 now checks peer progress throughout the hold and again after reattachment.
 
-Linux distribution builds for these versions, native video seek and decoder failures,
+The `--demux-fault video-seek` case uses a finite FFconcat playlist without a declared
+segment duration. Both owners start linked playback. When the affected producer seeks to
+20 seconds, its open video demuxer reports an illegal seek. All 32 macOS trials on FFmpeg
+5, 6, 7 and 9 retired that window's sessions, surfaces and tracks within 1.074 seconds.
+The peer kept its bindings and advanced during the hold and after cleanup. All 16 controls
+using playlists with declared durations passed at 0 and 400 ms RTT.
+
+Linux distribution builds for these versions, native decoder failures,
 the full partial-write and remote reconnect matrix, and
 native Windows playback still need qualification. One dedicated Vivido
 regression instance stalled during application shutdown

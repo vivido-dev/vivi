@@ -93,6 +93,19 @@ class DemuxFaultTest(unittest.TestCase):
                 self.assertEqual(existing.read(), b"intact")
             self.assertEqual(source.read_bytes(), b"intact")
 
+    def test_video_seek_reopens_the_intact_clip_without_removing_the_segment(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            source = directory / "original file.webm"
+            source.write_bytes(b"original clip")
+            media, restore = prepare_demux_fault("video-seek", source, directory)
+            with media.open("rb") as existing:
+                self.assertEqual(restore()["kind"], "video-seek")
+                self.assertEqual(existing.read(), b"ffconcat version 1.0\nfile segment\n")
+                self.assertTrue((directory / "segment").samefile(source))
+                self.assertTrue(media.samefile(source))
+            self.assertEqual(source.read_bytes(), b"original clip")
+
     def test_truncation_changes_only_the_private_copy_after_release(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
