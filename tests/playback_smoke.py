@@ -11,6 +11,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from fixtures.sway_windows import visible_rectangles
+
 
 def has_presented_picture(track):
     # FLUSH clears the PRESENTED milestone while the old receipt can remain visible in status.
@@ -26,6 +28,20 @@ def binding(track):
     return (*track_identity(track), track["media_epoch"], track["channel_generation"])
 
 
+def presentation_sample(video, audio):
+    return {
+        "video_binding": binding(video),
+        "audio_binding": binding(audio),
+        "video_us": video["last_presented_pts_us"],
+        "receipt": video["last_presentation_id"],
+        "audio_us": audio["playback"]["clock_pts_us"],
+        "video_track_clock_us": (video.get("playback") or {}).get("clock_pts_us"),
+        "decoded_video_us": video.get("last_decoded_pts_us"),
+        "last_video_media_id": video["last_media_id"],
+        "streaming": video["streaming"],
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", default="vivido", help="Vivido automation client")
@@ -38,6 +54,8 @@ def main():
     parser.add_argument("--resume-during-advance", action="store_true",
                         help="resume after a seek changes a track generation and before its target picture")
     parser.add_argument("--trace-control", action="store_true")
+    parser.add_argument("--first-resume-control", choices=("unbound-key", "timestamp-editor"),
+                        help="negative control for tracing a stalled first resume")
     parser.add_argument("--resource-dir", type=Path, help="private relay directory with the macOS resource sampler")
     parser.add_argument("--presenter-pid", type=int, help="private headless presenter started by the fixture")
     parser.add_argument("--seek-gate-dir", type=Path, help="private directory of the one-shot seek relay")
@@ -45,15 +63,25 @@ def main():
     parser.add_argument("--demux-fault", choices=("audio-reopen", "audio-seek", "video-read", "video-seek"),
                         help="observe the source failure injected by the private seek relay")
     parser.add_argument("--disconnect-retry", action="store_true")
+    parser.add_argument("--peer-socket", help="automation socket of an independently hosted peer")
+    parser.add_argument("--sway-presenter-pid", type=int, nargs="+",
+                        help="check both playback windows directly on the private Sway output")
     parser.add_argument("--peer-window", help="second window whose linked tracks must progress during the hold")
+    parser.add_argument("--eof-peer-dir", type=Path, help="private relay directory of a two-owner EOF trial")
     parser.add_argument("--frame-us", type=int, default=40_000)
     parser.add_argument("--seek-targets", default="20,35", help="alternating seek positions in seconds")
     parser.add_argument("--paused-eof-pts-us", type=int, help="test a paused seek to the last picture, then back")
     args = parser.parse_args()
+    if args.first_resume_control and not args.trace_control:
+        parser.error("--first-resume-control requires --trace-control")
     if args.resource_dir and not (args.presenter_pid and args.peer_window and args.cycles >= 2):
         parser.error("resource checks require the peer and at least two cycles")
-    if args.peer_window and not (args.seek_gate_dir or args.resource_dir):
-        parser.error("--peer-window requires a held seek")
+    if args.peer_socket and (not args.socket or not args.peer_window or Path(args.socket).samefile(args.peer_socket)):
+        parser.error("--peer-socket requires a peer window and a distinct subject socket")
+    if args.peer_window and not (args.seek_gate_dir or args.resource_dir or args.eof_peer_dir):
+        parser.error("--peer-window requires a held seek, delayed EOF audio or a resource check")
+    if args.eof_peer_dir and not (args.peer_window and args.paused_eof_pts_us is not None):
+        parser.error("--eof-peer-dir requires a peer window and exact paused EOF target")
     if (args.disconnect_seek or args.demux_fault) and not (args.seek_gate_dir and args.peer_window):
         parser.error("a disconnect trial requires its private relay and peer window")
     targets = [int(value) for value in args.seek_targets.split(",")]
@@ -61,9 +89,10 @@ def main():
         parser.error("positive cycles and at least one seek target are required")
     base = [args.binary, "msg"] + (["--socket", args.socket] if args.socket else ["-t", args.instance])
 
-    def command(*parts, window=args.window):
+    def command(*parts, window=args.window, address=None):
+        endpoint = [args.binary, "msg", "--socket", address] if address else base
         return subprocess.check_output(
-            base + list(parts) + ["--window-id", window], text=True, timeout=10
+            endpoint + list(parts) + ["--window-id", window], text=True, timeout=10
         )
 
     last_tracks = []
@@ -71,8 +100,13 @@ def main():
     def tracks():
         nonlocal last_tracks
         windows = json.loads(subprocess.check_output(base + ["list-windows"], text=True, timeout=10))["windows"]
-        window = next(w for w in windows if str(w["window_id"]) == args.window)
-        if window.get("occluded") or not window.get("visible", True):
+        window = next((w for w in windows if str(w["window_id"]) == args.window), None)
+        if window is None:
+            raise RuntimeError(f"playback window exited, last tracks={last_tracks}")
+        if args.sway_presenter_pid:
+            visible_rectangles(args.sway_presenter_pid)
+        visible = window.get("visible", True)
+        if window.get("occluded") or visible is False or (visible is None and not args.sway_presenter_pid):
             raise RuntimeError("test window is occluded or hidden; expose it before measuring physical presentation")
         values = json.loads(command("vivid", "tracks"))["tracks"]
         last_tracks = [
@@ -114,13 +148,14 @@ def main():
             and a["playback"]["paused"] is True and a["playback"]["clock_pts_us"] is not None
             and abs(a["playback"]["clock_pts_us"] - pts) < args.frame_us, "paused seek to requested frame", started)
 
-    def trace(phase):
+    def trace(phase, **details):
         if args.trace_control:
-            print(json.dumps({"phase": phase, "monotonic_ns": time.clock_gettime_ns(time.CLOCK_MONOTONIC)}),
-                  flush=True)
+            timestamp = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+            print(json.dumps({"phase": phase, "monotonic_ns": timestamp, **details}), flush=True)
+            return timestamp
 
     def peer_sample():
-        values = json.loads(command("vivid", "tracks", window=args.peer_window))["tracks"]
+        values = json.loads(command("vivid", "tracks", window=args.peer_window, address=args.peer_socket))["tracks"]
         video, = (t for t in values if t["kind"] == "video" and t["lifecycle"] == 1)
         audio, = (t for t in values if t["kind"] == "audio" and t["lifecycle"] == 1)
         assert audio["playback"]["paused"] is False, "peer paused during seek"
@@ -147,7 +182,7 @@ def main():
         # The presenter keeps this window open after the CLI exits, so cleanup is observable.
         deadline = time.monotonic() + args.transition_timeout
         while time.monotonic() < deadline:
-            if (args.seek_gate_dir / "route.json").exists():
+            if ((args.eof_peer_dir or args.seek_gate_dir) / "route.json").exists():
                 counts = {key: len(json.loads(command("vivid", key))[key]) for key in ("tracks", "surfaces", "sessions")}
                 if not any(counts.values()):
                     return counts
@@ -186,6 +221,15 @@ def main():
         return result
 
     initial = wait_for(lambda v, a: a["playback"]["paused"] is not None)
+    eof_peer = peer_sample() if args.eof_peer_dir else None
+    if eof_peer:
+        for subject, other in zip(initial, eof_peer["bindings"], strict=True):
+            identity = track_identity(subject)
+            assert identity[2:] == other[2:5], "owners did not reuse local context, surface and track IDs"
+            if args.peer_socket:
+                assert identity[:2] == other[:2], "independent presenters did not reuse window and session IDs"
+            else:
+                assert identity[:2] != other[:2], "subject and peer select the same owner on one presenter"
     if args.resource_dir:
         producer_pid = int((args.resource_dir / "producer.pid").read_text())
 
@@ -425,9 +469,10 @@ def main():
     if initial[1]["playback"]["paused"]:
         command("typing", " ")
     def check_cycle(cycle):
-        wait_for(lambda v, a: a["playback"]["paused"] is False)
+        wait_for(lambda v, a: a["playback"]["paused"] is False, f"playing before cycle {cycle + 1}")
+        trace(f"cycle_{cycle + 1}_pause")
         command("typing", " ")
-        video, audio = wait_for(lambda v, a: a["playback"]["paused"] is True)
+        video, audio = wait_for(lambda v, a: a["playback"]["paused"] is True, f"pause in cycle {cycle + 1}")
         frozen = audio["playback"]["clock_pts_us"]
         time.sleep(0.2)
         _, still = current_pair("while playback was paused")
@@ -456,9 +501,19 @@ def main():
             assert still_audio["playback"]["clock_pts_us"] == clock, "paused target clock advanced"
         before = video["last_presented_pts_us"]
         if args.trace_control:
-            timings["resume_requested_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-        command("typing", " ")
-        wait_for(lambda v, a: a["playback"]["paused"] is False and v["last_presented_pts_us"] > before)
+            control = args.first_resume_control if cycle == 0 else None
+            if control == "timestamp-editor":
+                command("typing", "g")
+            timings["resume_requested_ns"] = trace(f"cycle_{cycle + 1}_resume_requested")
+            receipt = json.loads(command("typing", "--report", "z" if control == "unbound-key" else " "))
+            if str(receipt["window_id"]) != args.window or receipt["written_bytes"] != 1:
+                raise RuntimeError("resume did not write one byte to the requested window")
+            trace(f"cycle_{cycle + 1}_resume_typed", input_sequence=receipt["input_sequence"],
+                  written_bytes=receipt["written_bytes"])
+        else:
+            command("typing", " ")
+        wait_for(lambda v, a: a["playback"]["paused"] is False and v["last_presented_pts_us"] > before,
+                 f"resumed picture in cycle {cycle + 1}")
         if args.trace_control:
             timings["resume_visible_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
         time.sleep(0.4)
@@ -475,16 +530,28 @@ def main():
                     time.sleep(0.2)
                     video, audio = current_pair("while tracing the resumed A/V offset")
                 samples.append({"elapsed_ms": round((time.monotonic() - observed) * 1000, 1),
-                                "video_binding": binding(video), "audio_binding": binding(audio),
-                                "video_us": video["last_presented_pts_us"], "receipt": video["last_presentation_id"],
-                                "audio_us": audio["playback"]["clock_pts_us"]})
+                                **presentation_sample(video, audio)})
             print(json.dumps({"cycle": cycle + 1, "offset_failure_us": offset, "samples": samples, **timings}),
                   flush=True)
         assert abs(offset) <= 80_000, f"A/V offset exceeded 80 ms: {offset}"
+        if args.trace_control:
+            timings["presentation"] = presentation_sample(video, audio)
         print(json.dumps({"cycle": cycle + 1, "offset_us": offset, "seek_ms": latency_ms, **timings}), flush=True)
         return offset
 
     offsets = [check_cycle(cycle) for cycle in range(args.cycles)]
+    if eof_peer:
+        before_quit = peer_sample()
+        assert before_quit["bindings"] == eof_peer["bindings"]
+        assert all(before_quit[k] > eof_peer[k] for k in ("video_us", "audio_us", "receipt"))
+        command("typing", "q")
+        retired = wait_retired()
+        after_quit = peer_sample()
+        assert after_quit["bindings"] == eof_peer["bindings"]
+        continued = peer_second(after_quit)
+        print(json.dumps({"eof_peer": {"initial": eof_peer, "before_quit": before_quit,
+                                      "retired": retired, "after_quit": after_quit, "continued": continued}}),
+              flush=True)
     print(json.dumps({"cycles": args.cycles, "max_abs_offset_us": max(map(abs, offsets))}), flush=True)
 
 

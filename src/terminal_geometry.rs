@@ -24,10 +24,23 @@ pub struct TerminalGeometry {
 impl TerminalGeometry {
     pub fn current() -> Self {
         let (cols, rows) = crossterm::terminal::size().unwrap_or((80, 24));
-        Self::current_with_reported_cells(cols, rows)
+        Self::with_reported_cells(cols, rows, query_cell_size_with_csi)
     }
 
-    fn current_with_reported_cells(cols: u16, rows: u16) -> Self {
+    /// Resolve a resize without reading replies or flushing pending keystrokes from the TTY.
+    pub fn for_resize(client: &VividClient, (cols, rows): (u16, u16)) -> Self {
+        Self::with_reported_cells(cols, rows, || {
+            Self::from_target_descriptor(&client.info().target_descriptor)
+                .ok()
+                .map(|geometry| (geometry.cell_width_px, geometry.cell_height_px))
+        })
+    }
+
+    fn with_reported_cells(
+        cols: u16,
+        rows: u16,
+        fallback_cell_size: impl FnOnce() -> Option<(u32, u32)>,
+    ) -> Self {
         let mut cols = cols.max(1);
         let mut rows = rows.max(1);
 
@@ -39,7 +52,7 @@ impl TerminalGeometry {
             }
         }
 
-        if let Some((cell_width_px, cell_height_px)) = query_cell_size_with_csi() {
+        if let Some((cell_width_px, cell_height_px)) = fallback_cell_size() {
             return Self::with_cell_size(cols, rows, cell_width_px, cell_height_px);
         }
 

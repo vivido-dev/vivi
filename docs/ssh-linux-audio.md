@@ -78,3 +78,17 @@ credentials and endpoints. It remains in effect after detach/reattach. Only an e
 Use matching current vivi, SDK/gateway, vvmux and Vivido builds. Physical pause/seek feedback must
 reach vivi through the gateway; an older presenter without the playback clock map produces an
 explicit observation timeout instead of guessing a resume position from packet admission.
+
+### Immediate audio loss on a Linux presenter
+
+If Vivido reports an audio output stream error (code 19) at startup, check the PCM
+backend on the machine running Vivido. On Debian 13 arm64 with
+`libasound2-plugins 1.2.12-2+b1`, the ALSA PulseAudio plugin returned EIO from
+`snd_pcm_avail_delay` while the stream was ready and PulseAudio was still preparing
+its first latency sample. A present sink and a new sink-input can both be visible
+during this failure.
+
+If a native PCM timing probe reproduces EIO on a prepared stream before the first
+write, use an ALSA PulseAudio plugin containing the upstream timing fix. It waits
+for the missing sample. Loss of an active server can also return EIO and requires
+restoring the output endpoint. [ALSA PulseAudio timing fix](https://github.com/alsa-project/alsa-plugins/commit/811c2ce69d1265ace42a05ef045ca1b4ed72e01c)

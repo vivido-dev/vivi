@@ -137,6 +137,19 @@ that operation is pending and measures the other window's audio clock and presen
 On the 400 ms long-GOP H.264/AAC route this exposed a presenter watchdog that counted decoder
 pre-roll toward its device timeout. The audio output now starts that interval when enabled.
 
+On Debian 13 arm64, delaying the first replacement audio packet at the final picture caused
+Vivi to exit a paused seek successfully before audio was ready. Vivi now sends video EOS once
+and waits on that generation for linked output. To exercise the race, run
+`tests/delayed_playback.py` with `--paused-eof-pts-us`, `--delay-eof-audio`,
+`--trace-control` and `--seek-peer`. Set the EOF argument to the last video frame's exact PTS.
+The peer must keep its original bindings and advance both clocks after the subject exits.
+
+In a separate zero-delay trial, a PTY reported new rows and columns without pixel dimensions.
+The former resize handler issued CSI 16 t and read a Pause keystroke while waiting for the reply.
+Playback now uses the PTY's dimensions and, when needed, cell dimensions from the settled
+presenter descriptor. The Linux fixture can place Pause inside the query/reply interval.
+[PTY resize fixture](../tests/fixtures/resize_playback.py)
+
 Use `--disconnect-seek` to close a private test connection at a selected seek boundary.
 For `open-video` and `open-audio`, `--after-accept` withholds a positive opening reply and
 `--disconnect-retry` also drops the retry. On a single disconnect Vivi now advances only the
@@ -228,7 +241,15 @@ Vivi refused a missing HEVC decoder. When the presenter lacked AAC or 24-bit PCM
 local CoreAudio if allowed. With local fallback disabled it reported the policy and exited.
 The independent VP9/Opus owner retained its bindings after each refusal.
 
-Linux distribution builds for these versions, post-admission presenter decoder failures,
+On the direct macOS route, a damaged AAC sample retired the presenter audio track.
+Seeking to a clean point reopened audio and retained the video track and scene.
+A damaged VP9 picture triggered a decoder reset on the original and replayed video
+generations. Vivi now keeps one keyframe pending during repeated rejection and services
+input while it waits. A later keyframe permits one coordinated forward seek. If the
+last group becomes readable again, Vivi discards stale buffered bytes on its open input
+and retries both tracks at the recovery position. [Two-window reset fixture](../tests/presenter_video_reset.py)
+
+Linux distribution builds for these versions,
 the full partial-write and remote reconnect matrix, and
 native Windows playback still need qualification. One dedicated Vivido
 regression instance stalled during application shutdown

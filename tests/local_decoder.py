@@ -2,46 +2,17 @@
 
 import argparse
 import json
-import shutil
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 
-from decoder_fixture import compile_output_sampler, decoder_windows, wait
-
-
-def omit_audio_packet(media, copy):
-    # Erase one complete encoded sample in a private copy. The MP4 index and video stay intact.
-    shutil.copyfile(media, copy)
-    listing = subprocess.check_output(
-        [
-            "ffprobe",
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-read_intervals",
-            "6%+2",
-            "-show_packets",
-            "-show_entries",
-            "packet=pts_time,pos,size",
-            "-of",
-            "json",
-            copy,
-        ],
-        timeout=10,
-    )
-    sample = next((p for p in json.loads(listing)["packets"] if 6 <= float(p["pts_time"]) < 6.1), None)
-    if sample is None:
-        raise ValueError("fixture needs an indexed audio sample near six seconds")
-    offset, size = int(sample["pos"]), int(sample["size"])
-    if not (0 < size <= 1024 * 1024 and 0 <= offset <= copy.stat().st_size - size):
-        raise ValueError("audio sample lies outside fixture bounds")
-    with copy.open("r+b") as stream:
-        stream.seek(offset)
-        stream.write(bytes(size))
-    return {"pts_s": sample["pts_time"], "offset": offset, "bytes": size}
+from decoder_fixture import (
+    compile_output_sampler,
+    decoder_windows,
+    omit_audio_packet,
+    wait,
+)
 
 
 def trial(args, root):

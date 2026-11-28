@@ -8,8 +8,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from delayed_playback import playback_status_label
 from fixtures.delayed_vivi import (
     ControlRecords,
+    EofAudioDelay,
     InjectedDisconnect,
     SeekGate,
     disconnect_after_accept,
@@ -17,13 +19,63 @@ from fixtures.delayed_vivi import (
     nonseekable_audio,
     prepare_demux_fault,
 )
+from fixtures.sway_windows import visible_rectangles
 
 
 def preface(kind):
     return b"VIVD" + bytes((1, 5, kind, 0)) + (4096).to_bytes(4, "big") + bytes(4)
 
 
+class SwayVisibilityTest(unittest.TestCase):
+    @patch.dict(os.environ, {"SWAYSOCK": "/fixture/socket"})
+    @patch("fixtures.sway_windows.subprocess.check_output")
+    def test_only_visible_nonoverlapping_views_of_the_presenter_qualify(self, get_tree):
+        def view(pid, x):
+            return {"type": "con", "pid": pid, "visible": True,
+                    "rect": {"x": x, "y": 0, "width": 100, "height": 100}}
+        left, right = view(41, 0), view(43, 100)
+        tree = {"nodes": [left, view(42, 0)], "floating_nodes": [right]}
+        get_tree.return_value = json.dumps(tree)
+        self.assertEqual(visible_rectangles([41, 43]), [left["rect"], right["rect"]])
+        for key, value in (("visible", False), ("rect", left["rect"]), ("pid", 42)):
+            with self.subTest(key=key), patch.dict(right, {key: value}):
+                get_tree.return_value = json.dumps(tree)
+                with self.assertRaises(RuntimeError):
+                    visible_rectangles([41, 43])
+
+
+class PlaybackStatusTest(unittest.TestCase):
+    def test_failure_report_keeps_only_the_player_label(self):
+        prefix = "0:20 / 2:35 | Vol 100% | "
+        for text, label in (
+            (prefix + "Paused | Buffering | Space pause/resume", "Paused"),
+            (prefix + "Goto> 1:30  Enter seek Esc cancel", "Goto"),
+            ("1:00:00 / --:-- | Muted | Resumed | Space pause/resume", "Resumed"),
+            (prefix + "arbitrary terminal text", "unknown"),
+            ("some other output | Resumed", "unknown"),
+        ):
+            with self.subTest(label=label):
+                self.assertEqual(playback_status_label(text), label)
+
+
 class SeekGateTest(unittest.TestCase):
+    def test_eof_delay_holds_only_the_first_audio_packet_after_channel_open(self):
+        def record(kind, body):
+            return len(body).to_bytes(4, "big") + kind.to_bytes(2, "big") + bytes(18) + body
+
+        opened = preface(2) + record(0x8000, b"test")
+        audio = record(0x8007, b"audio")
+        stream = opened + audio * 2
+        for split in range(len(stream) + 1):
+            parser = ControlRecords("send", None, [True], connection_kind=2)
+            gate = EofAudioDelay({})
+            offsets = []
+            for start, chunk in ((0, stream[:split]), (split, stream[split:])):
+                match = parser.observe(chunk, gate)
+                if match is not None:
+                    offsets.append(start + match)
+            self.assertEqual(offsets, [len(opened) + 23], split)
+
     def test_second_flush_holds_only_its_final_header_byte(self):
         body = bytes(range(64))
         header = len(body).to_bytes(4, "big") + b"\x03\x03" + bytes(18)

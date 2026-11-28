@@ -18,7 +18,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 use crate::cli::Config;
-use crate::terminal_geometry::TerminalGeometry;
 
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const STATUS_SHORTCUTS: &str =
@@ -31,7 +30,7 @@ pub enum Command {
     SeekTo(u64),
     VolumeBy(i32),
     ToggleMute,
-    Resize(TerminalGeometry),
+    Resize((u16, u16)),
     /// A file manager covered (`false`) or uncovered (`true`) the preview pane.
     SetVisible(bool),
     Quit,
@@ -543,9 +542,8 @@ fn input_loop(
                         }
                     }
                 }
-                Ok(Event::Resize(_, _)) => {
-                    let geometry = TerminalGeometry::current();
-                    let _ = commands.push(Command::Resize(geometry));
+                Ok(Event::Resize(cols, rows)) => {
+                    let _ = commands.push(Command::Resize((cols, rows)));
                     let _ = draw(&status, title.as_deref());
                 }
                 Ok(_) => {}

@@ -24,6 +24,32 @@ impl AudioIdentity {
             epoch: 1,
         }
     }
+
+    /// A packet error may have retired the sound track while video kept playing.
+    /// An explicit seek can reopen the decoder at the new source position.
+    pub(super) fn prepare_seek(
+        &mut self,
+        client: &mut VividClient,
+        metadata: &RequestMetadata,
+        gain: vivid_sdk::AudioGain,
+    ) -> io::Result<AdvancedPresenterAudio> {
+        let (configuration, _) = retire(client, &self.track, None, metadata)?;
+        if let Some(mut configuration) = configuration {
+            configuration.track_id = client.allocate_id()?;
+            self.track = client.create_track(configuration, &RequestMetadata::default())?;
+            if client.supports(vivid_protocol::registry::AUDIO_GAIN)
+                && let Err(error) = client.set_audio_gain(&self.track, gain)
+            {
+                let _ = client.destroy_track(&self.track, &RequestMetadata::default());
+                return Err(error);
+            }
+        }
+        Ok(AdvancedPresenterAudio {
+            track: self.track.clone(),
+            packet_ids: self.packet_ids.clone(),
+            records_per_second: self.rate,
+        })
+    }
 }
 
 pub(super) fn needs_restart(
@@ -169,7 +195,9 @@ pub(super) fn wait(
                         ui.set_muted(*muted);
                     }
                     Command::SetVisible(visible) => set_node_visible(client, node, visible)?,
-                    Command::Resize(value) => geometry = Some(value),
+                    Command::Resize(grid) => {
+                        geometry = Some(TerminalGeometry::for_resize(client, grid))
+                    }
                     _ => {}
                 }
             }

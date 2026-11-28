@@ -598,6 +598,18 @@ impl VideoDemuxer {
         }
     }
 
+    /// Discard buffered file bytes before retrying a rejected picture at the same position.
+    pub fn discard_seekable_input_buffer(&mut self) {
+        // SAFETY: NativeInput owns the open format context and its optional input AVIOContext.
+        // This demuxer has exclusive access. The caller seeks before reading any more packets.
+        unsafe {
+            let input = (*self.context).pb;
+            if !input.is_null() && (*input).seekable & AVIO_SEEKABLE_NORMAL != 0 {
+                avio_flush(input);
+            }
+        }
+    }
+
     pub fn seek_to_us(&mut self, target_pts_us: i64) -> io::Result<()> {
         self._input.arm();
         seek_context(

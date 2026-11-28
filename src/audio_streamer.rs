@@ -836,7 +836,8 @@ fn handle_commands(
                 }
                 ui.redraw()?;
             }
-            Command::Resize(geometry) => {
+            Command::Resize(grid) => {
+                let geometry = TerminalGeometry::for_resize(client, grid);
                 pane.resize(client, geometry, zoom)?;
                 ui.redraw()?;
             }

@@ -28,12 +28,13 @@ SEEK_PHASES = {
 
 class ControlRecords:
     """Read only the preface and record types. Skip bodies without copying or decoding."""
-    def __init__(self, direction, records, lane):
+    def __init__(self, direction, records, lane, connection_kind=0):
         self.direction = direction
         self.records = records
         self.prefix = bytearray()
         self.preface = direction == "send"
         self.lane = lane
+        self.connection_kind = connection_kind
         self.skip = 0
 
     def observe(self, data, gate=None):
@@ -53,7 +54,7 @@ class ControlRecords:
             if len(self.prefix) < size:
                 continue
             if self.preface:
-                self.lane[0] = self.prefix[:4] == b"VIVD" and self.prefix[6] == 0
+                self.lane[0] = self.prefix[:4] == b"VIVD" and self.prefix[6] == self.connection_kind
                 self.preface = False
             else:
                 self.skip = int.from_bytes(self.prefix[:4], "big")
@@ -68,6 +69,23 @@ class ControlRecords:
 
 class InjectedDisconnect(ConnectionError):
     """Close just the stream selected for the seek trial."""
+
+
+class EofAudioDelay:
+    """Delay only the first AUDIO_PACKET on the audio connection opened for the final seek."""
+    def __init__(self, counters):
+        self.counters = counters
+
+    def matches(self, kind):
+        if kind != 0x8007 or "eof_audio_held_ns" in self.counters:
+            return False
+        self.counters["eof_audio_held_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        return True
+
+    async def hold(self):
+        await asyncio.sleep(0.4)
+        self.counters["eof_audio_released_ns"] = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+        return False
 
 
 def prepare_demux_fault(mode, source, directory):
@@ -266,8 +284,10 @@ async def run(args):
     pending = set()
     servers = []
     routes = {}
+    audio_connections = 0
 
     async def relay(reader, writer, upstream, name):
+        nonlocal audio_connections
         task = asyncio.current_task()
         if len(pending) >= 16:
             counters["refused_connections"] += 1
@@ -293,10 +313,18 @@ async def run(args):
             counters["connections"] += 1
             # Only the producer sends a preface. Its kind also selects tracing for the reply stream.
             lane = [True]
+            delay_audio = False
+            if args.delay_eof_audio and name == "REALTIME":
+                audio_connections += 1
+                delay_audio = audio_connections == 2
+            outgoing = ControlRecords("send", records, lane) if args.trace_control or gate else None
+            outgoing_gate = gate
+            if delay_audio:
+                outgoing = ControlRecords("send", None, [True], connection_kind=2)
+                outgoing_gate = EofAudioDelay(counters)
+                lane[0] = False
             pumps = [
-                asyncio.create_task(forward(reader, peer, args.rtt_ms, counters,
-                                            ControlRecords("send", records, lane) if args.trace_control or gate else None,
-                                            gate)),
+                asyncio.create_task(forward(reader, peer, args.rtt_ms, counters, outgoing, outgoing_gate)),
                 asyncio.create_task(disconnect_after_accept(upstream_reader, gate, retry)
                                     if selected and args.after_accept else
                                     forward(upstream_reader, writer, args.rtt_ms, counters,
@@ -356,7 +384,7 @@ async def run(args):
     process = None
     with tempfile.TemporaryDirectory(prefix="vivi-delay-", dir="/tmp") as temp, ExitStack() as resources:
         try:
-            lane_gate = args.resource_check or (gate and gate.kind in CLASSES)
+            lane_gate = args.delay_eof_audio or args.resource_check or (gate and gate.kind in CLASSES)
             endpoints = {name: environment.get(f"VIVID_ENDPOINT_{name}") for name in CLASSES}
             if lane_gate:
                 # Mirror SDK discovery before assigning separate local listeners. Some
@@ -439,6 +467,7 @@ async def run(args):
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--trace-control", action="store_true")
+    cli.add_argument("--delay-eof-audio", action="store_true")
     cli.add_argument("--hold-seek", choices=SEEK_PHASES)
     cli.add_argument("--disconnect", action="store_true")
     cli.add_argument("--disconnect-retry", action="store_true")

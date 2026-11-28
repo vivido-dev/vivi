@@ -55,6 +55,10 @@ const PLAYBACK_START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a seek's pre-roll may still be in flight before its silence means end of file.
 const SEEK_OUTPUT_GRACE: Duration = Duration::from_secs(2);
 const PLAYBACK_COMPLETION_GRACE: Duration = Duration::from_secs(30);
+const SLOW_RECOVERY: Duration = Duration::from_secs(10);
+// Media §13 NEED_KEYFRAME reason codes.
+const DECODER_RESET: u64 = 2;
+const RELAY_PACKET_LOSS: u64 = 5;
 const SLOT_VIDEO: u64 = 1;
 const SLOT_AUDIO: u64 = 2;
 
@@ -315,7 +319,7 @@ impl AudioPause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VideoRecovery {
     minimum_epoch: u32,
-    advance_epoch: bool,
+    reason: u64,
     presentation_pts_us: Option<i64>,
     hold_serial: Option<u64>,
 }
@@ -344,11 +348,27 @@ struct StreamingRecoveryPlan {
     rebase_playback: bool,
 }
 
+#[derive(Clone, Copy)]
+struct VideoReplay {
+    rebase_playback: bool,
+    start_pts_us: i64,
+    decoder_reset: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DecoderReplay {
+    SendKey,
+    Wait,
+    RetryGroup,
+}
+
 /// One bounded lookahead and one optional jump per recovery operation. The demuxer belongs to
 /// this worker, so lookahead never disturbs the exact-target attempt or retains compressed data.
 struct RecoveryAttempt {
+    target_pts: i64,
     elapsed: Duration,
     sampled_at: Instant,
+    last_decoder_replay: Option<(i64, Duration)>,
     skipped: bool,
     next_rap: std::sync::mpsc::Receiver<io::Result<Option<i64>>>,
     stop: Arc<AtomicBool>,
@@ -384,12 +404,30 @@ impl RecoveryAttempt {
                 let _ = send.send(result);
             })?;
         Ok(Self {
+            target_pts: target,
             elapsed: Duration::ZERO,
             sampled_at: Instant::now(),
+            last_decoder_replay: None,
             skipped: false,
             next_rap,
             stop,
         })
+    }
+
+    // Allow one immediate exact replay. If the decoder rejects the same group again,
+    // keep the coordinator responsive while the existing forward-jump policy runs.
+    fn decoder_replay(&mut self, key_pts: i64) -> DecoderReplay {
+        if let Some((last_key, last_time)) = self.last_decoder_replay
+            && last_key == key_pts
+        {
+            if self.elapsed - last_time < SLOW_RECOVERY {
+                return DecoderReplay::Wait;
+            }
+            self.last_decoder_replay = Some((key_pts, self.elapsed));
+            return DecoderReplay::RetryGroup;
+        }
+        self.last_decoder_replay = Some((key_pts, self.elapsed));
+        DecoderReplay::SendKey
     }
 
     fn poll(&mut self, visible_unpaused: bool) -> io::Result<Option<i64>> {
@@ -398,7 +436,7 @@ impl RecoveryAttempt {
             self.elapsed += now.duration_since(self.sampled_at);
         }
         self.sampled_at = now;
-        if self.skipped || self.elapsed < Duration::from_secs(10) {
+        if !visible_unpaused || self.skipped || self.elapsed < SLOW_RECOVERY {
             return Ok(None);
         }
         match self.next_rap.try_recv() {
@@ -406,7 +444,11 @@ impl RecoveryAttempt {
                 self.skipped = true;
                 // Lookahead is an optional recovery policy. Failure to find/read a later RAP
                 // must not tear down an otherwise healthy exact-target decoder transaction.
-                Ok(result.unwrap_or(None))
+                let next = result.unwrap_or(None);
+                if let Some(target) = next {
+                    self.target_pts = target;
+                }
+                Ok(next)
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => Ok(None),
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -753,11 +795,10 @@ pub fn play_in(
     let mut started = false;
     let mut first_pts = None;
     let mut last_pts = None;
-    let mut recovery_rebase_pending = false;
-    let mut recovery_start_pts_us = None;
+    let mut pending_replay = None;
     let mut recovery_delivery_target = None;
     let mut recovery_attempt: Option<RecoveryAttempt> = None;
-    let mut forward_seek: Option<i64> = None;
+    let mut recovery_seek: Option<i64> = None;
     let mut resume_seek: Option<i64> = None;
     let mut hold_serial = 0;
     let mut resume_serial = 0;
@@ -793,8 +834,8 @@ pub fn play_in(
                 replacing = None;
             }
 
-            let skipping = forward_seek.is_some();
-            if let Some(target_pts) = forward_seek.take().or_else(|| resume_seek.take()) {
+            let continuing_attempt = recovery_seek.is_some();
+            if let Some(target_pts) = recovery_seek.take().or_else(|| resume_seek.take()) {
                 let from = recovery_delivery_target.unwrap_or(target_pts);
                 let (next_audio, activation) = seek_video_generation(
                     client,
@@ -831,9 +872,8 @@ pub fn play_in(
                     .is_paused()
                     .then(|| PausedSeekPreRoll::new(target_pts));
                 recovery_delivery_target = Some(target_pts);
-                recovery_rebase_pending = false;
-                recovery_start_pts_us = None;
-                if !skipping {
+                pending_replay = None;
+                if !continuing_attempt {
                     recovery_attempt = Some(RecoveryAttempt::new(path, target_pts)?);
                 }
                 timeline.hold(
@@ -841,7 +881,7 @@ pub fn play_in(
                     Some(target_pts.saturating_sub(timeline_origin_us).max(0) as u64),
                 );
                 if let Some(ui) = ui.as_ref() {
-                    ui.set_message(if skipping {
+                    ui.set_message(if continuing_attempt && target_pts > from {
                         format!(
                             "Slow recovery: skipped {:.2}s",
                             target_pts.saturating_sub(from) as f64 / 1_000_000.0
@@ -853,11 +893,17 @@ pub fn play_in(
                 }
             }
             let packets_before_generation = packet_id;
-            while let Some(media) = demuxer.next_media_packet()? {
-                local_audio.reap_finished(client);
-                let EncodedMediaPacket::Video(mut packet) = media else {
-                    continue;
+            let mut deferred_key = None;
+            loop {
+                let mut packet = match deferred_key.take() {
+                    Some(packet) => packet,
+                    None => match demuxer.next_media_packet()? {
+                        Some(EncodedMediaPacket::Video(packet)) => packet,
+                        Some(_) => continue,
+                        None => break,
+                    },
                 };
+                local_audio.reap_finished(client);
                 if let Some(geometry) = take_target_geometry(client, video_track.id())? {
                     let layout_geometry = layout.fit_geometry(geometry);
                     let size = display_size(
@@ -891,6 +937,12 @@ pub fn play_in(
                     );
                     let mut seek_target = None;
                     loop {
+                        // Paused input can stay in this loop until Resume or a new seek.
+                        if timeline.is_paused()
+                            && let Some(attempt) = &mut recovery_attempt
+                        {
+                            attempt.poll(false)?;
+                        }
                         if let Some(hold) = video_track.playback_hold()
                             && hold.serial > hold_serial
                             && hold.serial > resume_serial
@@ -947,7 +999,8 @@ pub fn play_in(
                                     });
                                     ui.redraw()?;
                                 }
-                                Command::Resize(geometry) => {
+                                Command::Resize(grid) => {
+                                    let geometry = TerminalGeometry::for_resize(client, grid);
                                     let layout_geometry = media_geometry(geometry, true);
                                     let size = display_size(
                                         info.width,
@@ -1091,8 +1144,7 @@ pub fn play_in(
                         }
 
                         awaiting_keyframe = true;
-                        recovery_rebase_pending = false;
-                        recovery_start_pts_us = None;
+                        pending_replay = None;
                         recovery_delivery_target = Some(target_pts);
                         recovery_attempt = None;
                         first_pts = None;
@@ -1142,8 +1194,11 @@ pub fn play_in(
                     // "fix" the stalled seek by taking the EOF recovery path below.
                     demuxer.seek_to_us(recovery_plan.resume_pts_us)?;
                     awaiting_keyframe = true;
-                    recovery_rebase_pending = recovery_plan.rebase_playback;
-                    recovery_start_pts_us = Some(recovery_plan.resume_pts_us);
+                    pending_replay = Some(VideoReplay {
+                        rebase_playback: recovery_plan.rebase_playback,
+                        start_pts_us: recovery_plan.resume_pts_us,
+                        decoder_reset: recovery.reason == DECODER_RESET,
+                    });
                     return Ok(retirement::Step::Next);
                 }
                 if packet.data.is_empty() || (awaiting_keyframe && !packet.key) {
@@ -1152,25 +1207,57 @@ pub fn play_in(
                 if awaiting_keyframe {
                     awaiting_keyframe = false;
                 }
-                if recovery_rebase_pending {
+                if let Some(replay) = pending_replay.take()
+                    && (replay.rebase_playback || replay.decoder_reset)
+                {
                     // A replacement decoder starts at this random-access unit, while linked audio keeps
                     // its original timestamp domain. Fast-forward that audio worker to the same point and
                     // publish the new authoritative clock before the keyframe, so a nested presenter does
                     // not wait in real time for skipped audio or hold the frame forever behind PLAY(0).
-                    let start_pts_us = recovery_start_pts_us.take().unwrap_or(packet.pts_us);
-                    recovery_delivery_target = Some(start_pts_us);
+                    let start_pts_us = replay.start_pts_us;
                     if recovery_attempt.is_none() {
-                        recovery_attempt = Some(RecoveryAttempt::new(path, start_pts_us)?);
+                        let target = if replay.rebase_playback {
+                            start_pts_us
+                        } else {
+                            play_start_override.unwrap_or(start_pts_us)
+                        };
+                        recovery_attempt = Some(RecoveryAttempt::new(path, target)?);
                     }
-                    audio_recovery.request(start_pts_us);
-                    crate::client::play(
-                        client,
-                        &video_track,
-                        start_pts_us,
-                        u64::from(presenter_audio.is_some()),
-                        MAXIMUM_LATENCY_US,
-                    )?;
-                    recovery_rebase_pending = false;
+                    if replay.decoder_reset
+                        && let Some(attempt) = recovery_attempt.as_mut()
+                    {
+                        let visible_unpaused = !timeline.is_paused()
+                            && video_track.playback_hold().is_none_or(|hold| !hold.held);
+                        if let Some(target) = attempt.poll(visible_unpaused)? {
+                            recovery_seek = Some(target);
+                            return Ok(retirement::Step::Next);
+                        }
+                        match attempt.decoder_replay(packet.pts_us) {
+                            DecoderReplay::SendKey => {}
+                            DecoderReplay::Wait => {
+                                pending_replay = Some(replay);
+                                deferred_key = Some(packet);
+                                thread::sleep(READINESS_POLL);
+                                continue;
+                            }
+                            DecoderReplay::RetryGroup => {
+                                demuxer.discard_seekable_input_buffer();
+                                recovery_seek = Some(attempt.target_pts);
+                                return Ok(retirement::Step::Next);
+                            }
+                        }
+                    }
+                    if replay.rebase_playback {
+                        recovery_delivery_target = Some(start_pts_us);
+                        audio_recovery.request(start_pts_us);
+                        crate::client::play(
+                            client,
+                            &video_track,
+                            start_pts_us,
+                            u64::from(presenter_audio.is_some()),
+                            MAXIMUM_LATENCY_US,
+                        )?;
+                    }
                 }
                 packet_id = packet_id
                     .checked_add(1)
@@ -1258,7 +1345,7 @@ pub fn play_in(
                     client.advance_channel(&video_track,
                         vivid_protocol::registry::channel_advance_reason::TIMELINE_DISCONTINUITY, &metadata)?;
                     pending_seek_metadata = Some(metadata);
-                    forward_seek = Some(target);
+                    recovery_seek = Some(target);
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "coordinated recovery skip"));
                 }
                 if let Some(ui) = ui.as_ref() {
@@ -1300,7 +1387,8 @@ pub fn play_in(
                                 });
                                 ui.redraw()?;
                             }
-                            Command::Resize(geometry) => {
+                            Command::Resize(grid) => {
+                                let geometry = TerminalGeometry::for_resize(client, grid);
                                 let layout_geometry = media_geometry(geometry, true);
                                 let size = display_size(
                                     info.width,
@@ -1426,8 +1514,11 @@ pub fn play_in(
                             )?;
                             demuxer.seek_to_us(recovery_plan.resume_pts_us)?;
                             awaiting_keyframe = true;
-                            recovery_rebase_pending = recovery_plan.rebase_playback;
-                            recovery_start_pts_us = Some(recovery_plan.resume_pts_us);
+                            pending_replay = Some(VideoReplay {
+                                rebase_playback: recovery_plan.rebase_playback,
+                                start_pts_us: recovery_plan.resume_pts_us,
+                                decoder_reset: recovery.reason == DECODER_RESET,
+                            });
                             consecutive_send_failures = 0;
                             return Ok(retirement::Step::Next);
                         }
@@ -1476,9 +1567,12 @@ pub fn play_in(
                             || seek_target_outstanding(play_start_override, last_pts),
                     );
                     demuxer.seek_to_us(recovery_plan.resume_pts_us)?;
-                    recovery_start_pts_us = Some(recovery_plan.resume_pts_us);
                     awaiting_keyframe = true;
-                    recovery_rebase_pending = started;
+                    pending_replay = Some(VideoReplay {
+                        rebase_playback: started,
+                        start_pts_us: recovery_plan.resume_pts_us,
+                        decoder_reset: false,
+                    });
                     return Ok(retirement::Step::Next);
                 }
                 consecutive_send_failures = 0;
@@ -1560,29 +1654,41 @@ pub fn play_in(
                 cancel_presenter_audio(client, &mut presenter_audio);
                 return Ok(retirement::Step::End);
             }
-            if !started && !video_start_ready(client, &video_track, presenter_audio.as_ref())? {
+            // EOS has already flushed the last picture. Stay on this generation while linked
+            // output becomes ready; re-entering the demux loop would see an empty seek.
+            let mut priming_started = Instant::now();
+            let mut recovery_at_eof = None;
+            while !started && !video_start_ready(client, &video_track, presenter_audio.as_ref())? {
+                if retirement::needs_restart(client, &video_track, replacing) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "native group retirement",
+                    )
+                    .into());
+                }
+                recovery_at_eof =
+                    take_video_recovery(&video_channel, &mut resume_serial, replacing)?;
+                if recovery_at_eof.is_some() {
+                    break;
+                }
                 if let Some(ui) = ui.as_ref() {
+                    let mut seek_target = None;
                     while let Some(command) = ui.try_command() {
                         match command {
                             Command::Quit => {
                                 cancel_presenter_audio(client, &mut presenter_audio);
                                 return Ok(retirement::Step::Quit);
                             }
+                            Command::SetVisible(visible) => {
+                                set_node_visible(client, &mut placed_node, visible)?;
+                            }
                             Command::SeekTo(target) => {
-                                resume_seek = Some(
-                                    timeline_origin_us
-                                        .saturating_add(i64::try_from(target).unwrap_or(i64::MAX)),
-                                )
+                                seek_target = Some(target);
+                                break;
                             }
                             Command::SeekBy(delta) => {
-                                resume_seek = Some(
-                                    timeline_origin_us
-                                        .saturating_add(
-                                            i64::try_from(timeline.current_us())
-                                                .unwrap_or(i64::MAX),
-                                        )
-                                        .saturating_add(delta),
-                                )
+                                accumulate_seek_by(&mut seek_target, timeline.current_us(), delta);
+                                break;
                             }
                             Command::TogglePause => {
                                 if timeline.is_paused() {
@@ -1595,13 +1701,30 @@ pub fn play_in(
                             _ => {}
                         }
                     }
+                    if let Some(target) = seek_target {
+                        let target = clamp_video_seek(target, timeline_origin_us, info.last_pts_us);
+                        timeline.user_seek(target);
+                        resume_seek = Some(
+                            timeline_origin_us
+                                .saturating_add(i64::try_from(target).unwrap_or(i64::MAX)),
+                        );
+                        return Ok(retirement::Step::Next);
+                    }
                     ui.set_message("Buffering");
                     ui.redraw()?;
                 }
-                thread::sleep(Duration::from_millis(10));
-                return Ok(retirement::Step::Next);
+                if video_track.playback_hold().is_some_and(|hold| hold.held) {
+                    priming_started = Instant::now();
+                } else if priming_started.elapsed() >= PLAYBACK_START_TIMEOUT {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "linked playback did not become ready at EOF",
+                    )
+                    .into());
+                }
+                thread::sleep(READINESS_POLL);
             }
-            if !started {
+            if !started && recovery_at_eof.is_none() {
                 start_video_playback(
                     config,
                     client,
@@ -1628,7 +1751,9 @@ pub fn play_in(
                 }
             }
 
-            let audio_wait_event = if let Some(audio) = presenter_audio.as_ref() {
+            let audio_wait_event = if let Some(recovery) = recovery_at_eof {
+                Some(AudioWaitEvent::Recovery(recovery))
+            } else if let Some(audio) = presenter_audio.as_ref() {
                 let audio_track = audio.track.clone();
                 wait_for_worker_or_event(&audio.worker, || {
                     if let Some(hold) = video_track.playback_hold()
@@ -1688,7 +1813,8 @@ pub fn play_in(
                             Command::SeekTo(target) => {
                                 seek_target = Some(target);
                             }
-                            Command::Resize(geometry) => {
+                            Command::Resize(grid) => {
+                                let geometry = TerminalGeometry::for_resize(client, grid);
                                 let layout_geometry = media_geometry(geometry, true);
                                 let size = display_size(
                                     info.width,
@@ -1777,8 +1903,11 @@ pub fn play_in(
                     )?;
                     demuxer.seek_to_us(resume_pts_us)?;
                     awaiting_keyframe = true;
-                    recovery_rebase_pending = started;
-                    recovery_start_pts_us = Some(resume_pts_us);
+                    pending_replay = Some(VideoReplay {
+                        rebase_playback: started,
+                        start_pts_us: resume_pts_us,
+                        decoder_reset: recovery.reason == DECODER_RESET,
+                    });
                     return Ok(retirement::Step::Next);
                 }
                 Some(AudioWaitEvent::Quit) => {
@@ -1819,8 +1948,7 @@ pub fn play_in(
                     }
 
                     awaiting_keyframe = true;
-                    recovery_rebase_pending = false;
-                    recovery_start_pts_us = None;
+                    pending_replay = None;
                     recovery_delivery_target = Some(target_pts);
                     recovery_attempt = None;
                     first_pts = None;
@@ -1963,8 +2091,7 @@ pub fn play_in(
                     }
 
                     awaiting_keyframe = true;
-                    recovery_rebase_pending = false;
-                    recovery_start_pts_us = None;
+                    pending_replay = None;
                     recovery_delivery_target = Some(target_pts);
                     recovery_attempt = None;
                     first_pts = None;
@@ -2215,7 +2342,8 @@ fn wait_for_playback_end(
                     Command::SeekTo(target) => {
                         seek_target = Some(target);
                     }
-                    Command::Resize(geometry) => {
+                    Command::Resize(grid) => {
+                        let geometry = TerminalGeometry::for_resize(client, grid);
                         let layout_geometry = media_geometry(geometry, true);
                         let size = display_size(
                             info.width,
@@ -2534,7 +2662,7 @@ fn seek_video_generation(
         metadata,
         recovery,
         local_audio,
-        retained: _,
+        retained,
         gain,
         was_paused,
         resume_ui,
@@ -2551,6 +2679,10 @@ fn seek_video_generation(
         Some(metadata) => metadata,
         None => seek_request_metadata()?,
     };
+    let reopening_audio = matches!(
+        audio,
+        SeekAudio::Running(None) | SeekAudio::Drained(None, _)
+    ) && retained.is_some();
     let advanced = match audio {
         SeekAudio::Running(Some(audio)) => {
             clear_audio_slot(client, surface)?;
@@ -2560,7 +2692,15 @@ fn seek_video_generation(
             clear_audio_slot(client, surface)?;
             advance_drained_presenter_audio_for_seek(client, audio, rate, &metadata)
         }
-        _ => None,
+        _ => retained.as_mut().and_then(|identity| {
+            match identity.prepare_seek(client, &metadata, gain) {
+                Ok(audio) => Some(audio),
+                Err(error) => {
+                    client.verbose(format_args!("presenter audio unavailable at seek: {error}"));
+                    None
+                }
+            }
+        }),
     };
     advance_video_channel(
         client,
@@ -2613,7 +2753,11 @@ fn seek_video_generation(
         .iter()
         .any(|(slot, value)| *slot == SLOT_VIDEO && value.as_u64() == Some(video.id()));
     let activation = if target_primed {
-        if let Some((audio, _)) = &next_audio {
+        // A fresh audio decoder creates its output on the first packet. The
+        // ordinary output-ready path binds it atomically with the primed video.
+        if let Some((audio, _)) = &next_audio
+            && !reopening_audio
+        {
             let resumed = prime_linked_seek(
                 client,
                 surface,
@@ -3555,7 +3699,7 @@ fn apply_video_recovery(
     epoch: &mut u32,
     started: bool,
 ) -> io::Result<()> {
-    if recovery.advance_epoch {
+    if recovery.reason != RELAY_PACKET_LOSS {
         *epoch = epoch
             .checked_add(1)
             .ok_or_else(|| io::Error::other("video epoch exhausted"))?
@@ -3644,7 +3788,7 @@ fn take_video_recovery(
                 }
                 recovery = Some(VideoRecovery {
                     minimum_epoch: request.minimum_epoch,
-                    advance_epoch: request.reason != 5,
+                    reason: request.reason,
                     presentation_pts_us: request.presentation_pts_us,
                     hold_serial: request.hold_serial,
                 });
@@ -4162,7 +4306,7 @@ mod tests {
     fn a_queued_keyframe_request_outranks_its_interframe_validation_error() {
         let recovery = VideoRecovery {
             minimum_epoch: 7,
-            advance_epoch: true,
+            reason: DECODER_RESET,
             presentation_pts_us: None,
             hold_serial: None,
         };
@@ -4194,8 +4338,10 @@ mod tests {
         let (send, receive) = std::sync::mpsc::sync_channel(1);
         send.send(Ok(Some(7_000_000))).unwrap();
         let mut attempt = RecoveryAttempt {
+            target_pts: 6_000_000,
             elapsed: Duration::ZERO,
             sampled_at: Instant::now() - Duration::from_secs(300),
+            last_decoder_replay: None,
             skipped: false,
             next_rap: receive,
             stop: Arc::new(AtomicBool::new(false)),
@@ -4206,8 +4352,33 @@ mod tests {
         assert_eq!(attempt.poll(true).unwrap(), None);
         attempt.sampled_at = Instant::now() - Duration::from_secs(2);
         assert_eq!(attempt.poll(true).unwrap(), Some(7_000_000));
+        assert_eq!(attempt.target_pts, 7_000_000);
         attempt.sampled_at = Instant::now() - Duration::from_secs(300);
         assert_eq!(attempt.poll(true).unwrap(), None);
+    }
+
+    #[test]
+    fn a_rejected_random_access_point_is_retried_after_visible_recovery_time() {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        send.send(Ok(None)).unwrap();
+        let mut attempt = RecoveryAttempt {
+            target_pts: 6_000_000,
+            elapsed: Duration::ZERO,
+            sampled_at: Instant::now(),
+            last_decoder_replay: None,
+            skipped: false,
+            next_rap: receive,
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        assert_eq!(attempt.decoder_replay(6_000_000), DecoderReplay::SendKey);
+        attempt.sampled_at = Instant::now() - SLOW_RECOVERY;
+        assert_eq!(attempt.poll(false).unwrap(), None);
+        assert_eq!(attempt.decoder_replay(6_000_000), DecoderReplay::Wait);
+        assert_eq!(attempt.decoder_replay(7_000_000), DecoderReplay::SendKey);
+        assert_eq!(attempt.decoder_replay(7_000_000), DecoderReplay::Wait);
+        attempt.sampled_at = Instant::now() - SLOW_RECOVERY;
+        assert_eq!(attempt.poll(true).unwrap(), None);
+        assert_eq!(attempt.decoder_replay(7_000_000), DecoderReplay::RetryGroup);
     }
 
     #[test]
