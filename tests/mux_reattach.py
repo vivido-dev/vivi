@@ -140,16 +140,33 @@ exec /bin/sh''')
                 pass
         return connected
 
+    def playback_diagnostic(self):
+        inner = self.mux("inspect-media", "--pane-id", "1")["tracks"]
+        outer = self.vivido("vivid", "tracks", "--window-id", str(self.window))["tracks"]
+        inner_fields = ("kind", "epoch", "inner_channel_generation", "keyframe_needed", "queued_packets",
+                        "queued_bytes", "available_packet_credit", "available_byte_credit", "outer_mapping_fresh")
+        outer_fields = ("kind", "session_id", "channel_generation", "media_epoch", "last_media_id",
+                        "last_decoded_pts_us", "last_presentation_id", "last_presented_pts_us", "streaming")
+
+        def media_tracks(tracks, fields):
+            return [{k: t[k] for k in fields} for t in tracks if t["kind"] in ("audio", "video")]
+
+        window = next(w for w in self.vivido("list-windows")["windows"] if w["window_id"] == self.window)
+        return {"inner": media_tracks(inner, inner_fields), "outer": media_tracks(outer, outer_fields),
+                "window": {k: window[k] for k in ("visible", "occluded")}}
+
     def sample(self):
         tracks = self.vivido("vivid", "tracks", "--window-id", str(self.window))["tracks"]
         physical = {t["kind"]: t for t in tracks if t["kind"] in ("audio", "video") and t["lifecycle"] == 1}
         if set(physical) != {"video", "audio"}:
             return None
         video, audio = physical["video"], physical["audio"]
+        assert video["session_id"] == audio["session_id"], "linked tracks belong to different sessions"
         clock = audio.get("playback") or {}
         if not video.get("last_presentation_id") or clock.get("clock_pts_us") is None:
             return None
         return {"video_us": video["last_presented_pts_us"], "receipt": video["last_presentation_id"],
+                "outer_session_id": video["session_id"],
                 "audio_us": clock["clock_pts_us"], "paused": clock["paused"],
                 "outer_video": [video[k] for k in ("context_id", "surface_id", "track_id", "channel_generation", "media_epoch")],
                 "outer_audio": [audio[k] for k in ("context_id", "surface_id", "track_id", "channel_generation", "media_epoch")]}
@@ -170,6 +187,17 @@ exec /bin/sh''')
 def keys(binding):
     return {kind: tuple(track[k] for k in ("producer_id", "context_id", "surface_id", "track_id"))
             for kind, track in binding["tracks"].items()}
+
+
+def peer_progress(peer, before):
+    after = peer.observed("independent peer second",
+                          lambda s: s["paused"] is False and s["video_us"] >= before["video_us"] + 1_000_000
+                          and s["audio_us"] >= before["audio_us"] + 1_000_000
+                          and s["receipt"] > before["receipt"])
+    assert after["outer_audio"] == before["outer_audio"], "peer audio binding changed"
+    assert after["outer_video"] == before["outer_video"], "peer video binding changed"
+    assert after["outer_session_id"] == before["outer_session_id"], "peer presenter session changed"
+    return after
 
 
 def run(opts, evidence):
@@ -201,12 +229,13 @@ def run(opts, evidence):
             sampled_at = time.monotonic()
             row["before"] = owner.sample()
             peer_before = peer.sample()
+            row["peer_before"] = peer_before
             inner_before = owner.bindings()
             client = owner.mux("list-clients")["clients"][0]["client_id"]
             if opts.drop_ssh:
                 peer_links = peer.connections()
                 affected_links = owner.connections()
-                assert peer_links and affected_links, "both SSH transports must be carrying playback"
+                assert len(peer_links) == len(affected_links) == 3, "expected control, realtime and bulk SSH streams"
                 (owner.path / "offline").touch()
             else:
                 owner.mux("detach-client", "--client-id", str(client))
@@ -218,14 +247,27 @@ def run(opts, evidence):
             row["hidden"] = hidden
             assert keys(hidden) == keys(owner_identity) and hidden["pid"] == owner_identity["pid"]
             assert not owner.vivido("vivid", "tracks", "--window-id", str(owner.window))["tracks"]
-            time.sleep(opts.hold_seconds)
-            peer_after = peer.observed("independent peer second",
-                                       lambda s: s["video_us"] >= peer_before["video_us"] + 1_000_000
-                                       and s["audio_us"] >= peer_before["audio_us"] + 1_000_000
-                                       and s["receipt"] > peer_before["receipt"])
+            # Sample throughout longer outages so progress just after detach cannot mask a stall.
+            intervals = (opts.hold_seconds + 4) // 5
+            peer_after = peer_before
+            row["peer_during_hold"] = []
+            for _ in range(intervals):
+                time.sleep(opts.hold_seconds / intervals)
+                try:
+                    peer_after = peer_progress(peer, peer_after)
+                except RuntimeError:
+                    try:
+                        row["stalled_peer"] = peer.playback_diagnostic()
+                    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                        row["stalled_peer"] = {"observation_error": type(error).__name__}
+                    if opts.drop_ssh:
+                        row["peer_streams_unchanged"] = peer.connections() == peer_links
+                    raise
+                row["peer_during_hold"].append({
+                    **peer_after, "elapsed_ms": round((time.monotonic() - detached_at) * 1000, 1)
+                })
             row["peer_detached_progress_us"] = [peer_after["video_us"] - peer_before["video_us"],
                                                 peer_after["audio_us"] - peer_before["audio_us"]]
-            assert peer_before["outer_audio"] == peer_after["outer_audio"] and peer_before["outer_video"] == peer_after["outer_video"]
             assert peer_identity == peer.bindings()
             assert not owner.mux("list-clients")["clients"]
             assert not owner.vivido("vivid", "tracks", "--window-id", str(owner.window))["tracks"]
@@ -249,6 +291,10 @@ def run(opts, evidence):
                                        and abs(s["audio_us"] - row["before"]["audio_us"]) < 41_667, start)
             row["restore_ms"] = round((time.monotonic() - start) * 1000, 1)
             row["restored"] = first
+            peer_restored = peer.sample()
+            assert peer_restored and all(
+                peer_restored[k] == peer_after[k] for k in ("outer_session_id", "outer_audio", "outer_video")
+            ), "peer disappeared or changed bindings during reattachment"
             if mode == "playing":
                 # The producer can play between the last sample and detach, and again after
                 # reattachment. Time spent with no presenter must never advance its media time.
@@ -262,11 +308,15 @@ def run(opts, evidence):
                 time.sleep(0.25)
                 frozen = owner.sample()
                 assert frozen["video_us"] == first["video_us"] and frozen["audio_us"] == first["audio_us"] and frozen["paused"]
+                row["frozen"] = frozen
                 owner.input("typing", " ")
             later = owner.observed("continued linked output", lambda s: s["video_us"] >= first["video_us"] + 1_000_000
                                    and s["receipt"] > first["receipt"] and s["paused"] is False
                                    and abs(s["audio_us"] - s["video_us"]) <= 80_000)
             row["continued"] = later
+            row["peer_restored"] = peer_restored
+            row["peer_continued"] = peer_progress(peer, peer_restored)
+            assert peer_identity == peer.bindings(), "peer producer or mapping changed after reattachment"
             if opts.loopback_ssh:
                 clients = owner.ssh_clients()
                 assert len(set(clients)) == len(clients) == number + 1
@@ -276,7 +326,7 @@ def run(opts, evidence):
                 row["ssh_client_pids"] = {"affected": clients, "peer": peer_client}
                 if opts.drop_ssh:
                     fresh_links = owner.connections()
-                    assert fresh_links and fresh_links.isdisjoint(affected_links)
+                    assert len(fresh_links) == 3 and fresh_links.isdisjoint(affected_links)
                     assert peer.connections() == peer_links
                     row["ssh_connections"] = {"lost": len(affected_links), "replacement": len(fresh_links),
                                               "uninterrupted_peer": len(peer_links)}
@@ -285,6 +335,8 @@ def run(opts, evidence):
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise SystemExit("Run with assertions enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("vivido", "vvmux", "vivi", "media", "output"):
         parser.add_argument("--" + name, type=lambda p: Path(p).resolve(), required=True)

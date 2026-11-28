@@ -190,6 +190,13 @@ as `NotSeekable`. At 0, 50, 150 and 400 ms RTT, all four producer versions (5, 6
 continued video on the original surface and node. The peer kept the same bindings and advanced
 both during the hold and after cleanup.
 
+Two native macOS windows also exercised 45-second mux detachments over loopback SSH. Both
+VP9/Opus and H.264/AAC restored playing and paused media after an orderly detach. VP9/Opus
+also recovered after the affected owner's control, realtime and bulk connections were cut.
+In one H.264/AAC link-loss run the untouched peer's video stopped at 23.292 s while its
+audio advanced to 39.413 s. Two native repeats passed both rounds. The mux reattachment fixture
+now checks peer progress throughout the hold and again after reattachment.
+
 Linux distribution builds for these versions, native video seek and decoder failures,
 the full partial-write and remote reconnect matrix, and
 native Windows playback still need qualification. One dedicated Vivido
