@@ -1912,6 +1912,12 @@ fn seek_context(
         / i128::from(time_base.num).saturating_mul(1_000_000);
     let timestamp = timestamp.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
     let result = unsafe { av_seek_frame(context, stream_index, timestamp, AVSEEK_FLAG_BACKWARD) };
+    if result == AVERROR(libc::ESPIPE) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotSeekable,
+            "could not seek media on a non-seekable input",
+        ));
+    }
     if result < 0 {
         return Err(ffmpeg_error("could not seek media", result));
     }

@@ -10,7 +10,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from fixtures.delayed_vivi import SEEK_PHASES
+from fixtures.delayed_vivi import DEMUX_FAULTS, SEEK_PHASES
 
 
 def linked(tracks):
@@ -183,6 +183,8 @@ def measure(args, rtt):
                     details = transport["seek_gate"].get("source_fault", {})
                     if details.get("kind") != args.demux_fault or transport["half_close_timeouts"]:
                         result.update(passed=False, error="source fault did not run or relay failed to drain")
+                    elif args.demux_fault == "audio-seek" and transport.get("audio_failures") != {"worker_NotSeekable": 1}:
+                        result.update(passed=False, error="expected one NotSeekable error from the replacement audio worker")
                     elif args.demux_fault == "audio-reopen" and transport.get("audio_failures") not in (
                         {"worker_Other": 1}, {"worker_NotFound": 1},
                     ):
@@ -222,8 +224,8 @@ if __name__ == "__main__":
                        help="disconnect at this seek phase and check isolation against a second producer")
     phase.add_argument("--resource-check", action="store_true",
                        help="on macOS, count live workers and descriptors after alternating media lane losses")
-    phase.add_argument("--demux-fault", choices=("audio-reopen", "video-read"),
-                       help="withdraw the audio source or truncate a private H.264/MP4 copy during seek")
+    phase.add_argument("--demux-fault", choices=DEMUX_FAULTS,
+                       help="withdraw audio, reopen Opus on a non-seekable pipe, or truncate H.264 pre-roll")
     cli.add_argument("--disconnect-retry", action="store_true", help="also disconnect the replacement lane's retry")
     cli.add_argument("--after-accept", action="store_true", help="disconnect after the presenter accepts the new lane")
     cli.add_argument("--peer-media", type=lambda value: Path(value).resolve(),

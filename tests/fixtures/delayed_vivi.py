@@ -10,12 +10,14 @@ import signal
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 CHUNK = 4096
 QUEUE = 32
 BYTES_PER_SECOND = 4 * 1024 * 1024
 CLASSES = ("CONTROL", "INTERACTIVE", "REALTIME", "BULK")
+DEMUX_FAULTS = ("audio-reopen", "audio-seek", "video-read")
 # Control-record types or dedicated endpoint names, in a paused linked seek.
 SEEK_PHASES = {
     "advance-audio": (0x0128, 1), "advance-video": (0x0128, 2),
@@ -106,6 +108,34 @@ def prepare_demux_fault(mode, source, directory):
                 "packet_offset": offset, "packet_size": size, "packet_pts_s": packet["pts_time"]}
 
     return media, truncate
+
+
+@contextmanager
+def nonseekable_audio(source, directory):
+    """Expose two valid Opus packets on a pipe when the replacement audio worker opens its input."""
+    media = directory / ("source" + source.suffix)
+    media.symlink_to(source.resolve())
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader:
+        with os.fdopen(write_fd, "wb") as writer:
+            # No reader consumes bytes until after FLUSH. Bound the preparation even for a
+            # source with oversized packets or tags, and close the writer to leave a finite input.
+            os.set_blocking(write_fd, False)
+            subprocess.run([
+                "ffmpeg", "-nostdin", "-v", "error", "-i", str(source), "-map", "0:a:0",
+                "-map_metadata", "-1", "-frames:a", "2", "-c:a", "copy", "-f", "opus", "pipe:1",
+            ], stdout=writer, stderr=subprocess.DEVNULL, check=True, timeout=15)
+        pipe_path = Path(f"/dev/fd/{reader.fileno()}")
+        if not pipe_path.exists():
+            raise ValueError("audio-seek requires /dev/fd")
+        replacement = directory / "replacement"
+        replacement.symlink_to(pipe_path)
+
+        def switch():
+            replacement.replace(media)
+            return {"kind": "audio-seek", "format": "ogg", "codec": "opus"}
+
+        yield media, switch, (reader.fileno(),)
 
 
 class SeekGate:
@@ -307,7 +337,7 @@ async def run(args):
                         failures[key] = failures.get(key, 0) + 1
 
     process = None
-    with tempfile.TemporaryDirectory(prefix="vivi-delay-", dir="/tmp") as temp:
+    with tempfile.TemporaryDirectory(prefix="vivi-delay-", dir="/tmp") as temp, ExitStack() as resources:
         try:
             lane_gate = args.resource_check or (gate and gate.kind in CLASSES)
             endpoints = {name: environment.get(f"VIVID_ENDPOINT_{name}") for name in CLASSES}
@@ -336,19 +366,24 @@ async def run(args):
             if "VIVID_ENDPOINT_CONTROL" not in environment:
                 raise ValueError("launch this fixture inside its dedicated presenter pane")
             media = args.media
+            pass_fds = ()
             if args.demux_fault:
                 try:
-                    media, gate.source_fault = prepare_demux_fault(args.demux_fault, media, Path(temp))
+                    if args.demux_fault == "audio-seek":
+                        media, gate.source_fault, pass_fds = resources.enter_context(nonseekable_audio(media, Path(temp)))
+                    else:
+                        media, gate.source_fault = prepare_demux_fault(args.demux_fault, media, Path(temp))
                 except (OSError, KeyError, ValueError, subprocess.SubprocessError):
-                    counters["source_setup_error"] = (
-                        "video-read needs ffprobe and a seekable H.264 clip covering 20 seconds"
-                        if args.demux_fault == "video-read" else "could not prepare the private audio source"
-                    )
+                    counters["source_setup_error"] = {
+                        "video-read": "video-read needs ffprobe and a seekable H.264 clip covering 20 seconds",
+                        "audio-seek": "audio-seek needs /dev/fd, ffmpeg and a clip with Opus audio",
+                        "audio-reopen": "could not prepare the private audio source",
+                    }[args.demux_fault]
                     return 2
             verbose = args.trace_control or args.demux_fault
             process = await asyncio.create_subprocess_exec(
                 args.vivi, *(["--verbose"] if verbose else []), "--fullscreen", media,
-                env=environment, stderr=asyncio.subprocess.PIPE,
+                env=environment, stderr=asyncio.subprocess.PIPE, pass_fds=pass_fds,
             )
             if args.resource_check:
                 (args.report.parent / "producer.pid").write_text(str(process.pid))
@@ -390,7 +425,7 @@ if __name__ == "__main__":
     cli.add_argument("--disconnect", action="store_true")
     cli.add_argument("--disconnect-retry", action="store_true")
     cli.add_argument("--resource-check", action="store_true")
-    cli.add_argument("--demux-fault", choices=("audio-reopen", "video-read"))
+    cli.add_argument("--demux-fault", choices=DEMUX_FAULTS)
     cli.add_argument("--after-accept", action="store_true")
     cli.add_argument("--rtt-ms", type=int, required=True, choices=(0, 50, 150, 400))
     cli.add_argument("--vivi", type=Path, required=True)

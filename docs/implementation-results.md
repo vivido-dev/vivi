@@ -180,8 +180,18 @@ at 48 kHz and returned audible samples after a seek. The embedded-presenter suit
 6.1.6 and 7.1.5. On 5.1.10, 13 presenter integration tests failed. The SDK native presenter
 requires FFmpeg 6 or later.
 
-Linux distribution builds for these versions, two-owner playback with each older producer,
-native seek-call and decoder failures, the full partial-write and remote reconnect matrix, and
+Each older producer completed 20 two-owner macOS playback trials against a separate FFmpeg 9
+Vivido presenter. Both codecs held the exact 20 s target. Losing the audio source preserved the
+video track, and a truncated H.264 pre-roll packet retired only its owner.
+
+The `--demux-fault audio-seek` fixture switches the replacement audio input to a finite Ogg/Opus
+pipe during a held seek. Vivi now distinguishes FFmpeg's illegal-seek error at `av_seek_frame`
+as `NotSeekable`. At 0, 50, 150 and 400 ms RTT, all four producer versions (5, 6, 7 and 9)
+continued video on the original surface and node. The peer kept the same bindings and advanced
+both during the hold and after cleanup.
+
+Linux distribution builds for these versions, native video seek and decoder failures,
+the full partial-write and remote reconnect matrix, and
 native Windows playback still need qualification. One dedicated Vivido
 regression instance stalled during application shutdown
 and required terminating that owned test process; Vivido-wide shutdown was not changed by this

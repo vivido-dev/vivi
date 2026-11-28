@@ -36,7 +36,7 @@ def main():
     parser.add_argument("--presenter-pid", type=int, help="private headless presenter started by the fixture")
     parser.add_argument("--seek-gate-dir", type=Path, help="private directory of the one-shot seek relay")
     parser.add_argument("--disconnect-seek", help="selected disconnect phase of the isolated relay")
-    parser.add_argument("--demux-fault", choices=("audio-reopen", "video-read"),
+    parser.add_argument("--demux-fault", choices=("audio-reopen", "audio-seek", "video-read"),
                         help="observe the source failure injected by the private seek relay")
     parser.add_argument("--disconnect-retry", action="store_true")
     parser.add_argument("--peer-window", help="second window whose linked tracks must progress during the hold")
@@ -151,7 +151,7 @@ def main():
     def observe_retirement(old_video, target_us, nodes, started):
         deadline = started + args.transition_timeout
         result = {}
-        if args.disconnect_seek == "open-audio" or args.demux_fault == "audio-reopen":
+        if args.disconnect_seek == "open-audio" or args.demux_fault in ("audio-reopen", "audio-seek"):
             first = None
             while time.monotonic() < deadline:
                 tracks = json.loads(command("vivid", "tracks"))["tracks"]

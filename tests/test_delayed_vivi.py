@@ -1,6 +1,7 @@
 """Regression for holding a record header across arbitrary Unix stream read boundaries."""
 import asyncio
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -13,6 +14,7 @@ from fixtures.delayed_vivi import (
     SeekGate,
     disconnect_after_accept,
     forward,
+    nonseekable_audio,
     prepare_demux_fault,
 )
 
@@ -56,6 +58,29 @@ class SeekGateTest(unittest.TestCase):
 
 
 class DemuxFaultTest(unittest.TestCase):
+    @unittest.skipUnless(Path("/dev/fd").is_dir(), "audio-seek uses Unix /dev/fd")
+    def test_seek_source_switches_only_the_next_open_and_closes_its_descriptor(self):
+        def write_packets(*args, stdout, **kwargs):
+            stdout.write(b"two packets")
+
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            source = directory / "original.webm"
+            source.write_bytes(b"original")
+            with (
+                patch("fixtures.delayed_vivi.subprocess.run", side_effect=write_packets),
+                nonseekable_audio(source, directory) as (alias, switch, (fd,)),
+                alias.open("rb") as existing,
+            ):
+                self.assertEqual(switch()["kind"], "audio-seek")
+                with alias.open("rb") as reopened:
+                    self.assertFalse(reopened.seekable())
+                    self.assertEqual(reopened.read(), b"two packets")
+                self.assertEqual(existing.read(), b"original")
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+            self.assertEqual(source.read_bytes(), b"original")
+
     def test_withdrawal_only_removes_the_private_name(self):
         with tempfile.TemporaryDirectory() as temp:
             directory = Path(temp)
