@@ -2,46 +2,13 @@
 
 import argparse
 import json
-import os
-import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 from pathlib import Path
 
-from playback_smoke import binding, has_presented_picture
-
-MISSING = "FFmpeg has no decoder for the audio stream"
-
-
-def child(root, vivi, media):
-    wait(lambda: (root / "start").exists(), "peer startup", timeout=30)
-    proc = subprocess.Popen([vivi, "--fullscreen", "--verbose", media], stderr=subprocess.PIPE)
-    (root / "pid").write_text(str(proc.pid))
-    diagnostics = {"missing_decoder": 0, "other_audio_failure": 0}
-    for line in proc.stderr:
-        # Only retain classifications. Verbose diagnostic text can include paths.
-        if line.rstrip().endswith(MISSING.encode()):
-            diagnostics["missing_decoder"] += 1
-        elif b"could not submit an audio packet" in line or b"could not decode an audio frame" in line:
-            diagnostics["packet_error"] = diagnostics.get("packet_error", 0) + 1
-        elif b"after local output preparation failed" in line or b"local audio completion failed" in line:
-            diagnostics["other_audio_failure"] += 1
-    result = root / "exit.tmp"
-    result.write_text(json.dumps(dict(exit_status=proc.wait(), **diagnostics)))
-    result.replace(root / "exit")
-
-
-def wait(probe, label, timeout=8):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        value = probe()
-        if value:
-            return value
-        time.sleep(0.04)
-    raise RuntimeError(f"timed out waiting for {label}")
+from decoder_fixture import compile_output_sampler, decoder_windows, wait
 
 
 def omit_audio_packet(media, copy):
@@ -78,132 +45,21 @@ def omit_audio_packet(media, copy):
 
 
 def trial(args, root):
-    env = dict(os.environ, XDG_RUNTIME_DIR=str(root), AGENT_MESH_WATCH="off")
-    for name in (
-        "VIVIDO_SOCKET",
-        "VIVIDO_WINDOW_ID",
-        "VIVID_AUDIO_FALLBACK",
-        "VVMUX_SESSION",
-        "VIVID_REMOTE",
-    ):
-        env.pop(name, None)
     source = root / "subject.mp4"
     packet = None
     if args.midstream == "loss":
         packet = omit_audio_packet(args.media, source)
     else:
         source.symlink_to(args.media.resolve())
-    startup = root / "startup"
-    with startup.open("w") as out:
-        host = subprocess.Popen(
-            [
-                args.vivido,
-                "--headless",
-                "--foreground",
-                "--session",
-                "decoder-check",
-                "--hold",
-                "--headless-size",
-                "120x40",
-                "-e",
-                sys.executable,
-                Path(__file__).resolve(),
-                "child",
-                root,
-                args.vivi,
-                source,
-            ],
-            env=env,
-            stdout=out,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-    socket = None
+    with decoder_windows(args, root, source) as (presenter, window, peer):
+        msg, query = presenter.msg, presenter.query
+        sample, nodes, advance = presenter.sample, presenter.nodes, presenter.advance
 
-    def msg(*parts):
-        return subprocess.check_output(
-            [args.vivido, "msg", "--socket", socket, *parts], env=env, text=True, timeout=5
-        )
+        def frozen():
+            before = sample(window, False)
+            time.sleep(0.2)
+            return before is not None and sample(window, False) == before
 
-    def query(window, key):
-        return json.loads(msg("vivid", key, "--window-id", window))[key]
-
-    def nodes(window, identity):
-        scene = json.loads(
-            msg("vivid", "scene-status", "--session-id", str(identity[1]), "--window-id", window)
-        )
-        values = sorted(
-            (n["owning_context_id"], n["node_id"], n["surface_context_id"], n["surface_id"])
-            for n in scene["nodes"]
-        )
-        assert any(n[2:] == tuple(identity[2:4]) for n in values), "video surface lost its scene node"
-        return values
-
-    def sample(window, audio):
-        tracks = query(window, "tracks")
-        if len(tracks) != 1 + int(audio):
-            return None
-        tracks = sorted(tracks, key=lambda track: track["kind"] != "video")
-        v = tracks[0]
-        if any(t["lifecycle"] != 1 for t in tracks):
-            return None
-        if v["kind"] != "video" or not has_presented_picture(v):
-            return None
-        state = {
-            "bindings": [binding(t) for t in tracks],
-            "pts_us": v["last_presented_pts_us"],
-            "receipt": v["last_presentation_id"],
-        }
-        if audio:
-            a = tracks[1]
-            clock = a.get("playback") or {}
-            if (
-                a["kind"] != "audio"
-                or clock.get("paused") is not False
-                or clock.get("clock_pts_us") is None
-            ):
-                return None
-            state["audio_us"] = clock["clock_pts_us"]
-        return state
-
-    def frozen():
-        before = sample(window, False)
-        time.sleep(0.2)
-        return before is not None and sample(window, False) == before
-
-    def advance(window, previous):
-        audio = "audio_us" in previous
-        interval_us = 1_000_000 if audio else 500_000
-
-        def advanced():
-            state = sample(window, audio)
-            if state:
-                assert state["bindings"] == previous["bindings"], "track bindings changed"
-                if (
-                    state["receipt"] > previous["receipt"]
-                    and state["pts_us"] >= previous["pts_us"] + interval_us
-                    and (not audio or state["audio_us"] >= previous["audio_us"] + interval_us)
-                ):
-                    return state
-
-        return wait(advanced, "successive frame acknowledgments")
-
-    try:
-
-        def address():
-            if host.poll() is not None:
-                raise RuntimeError("private presenter exited during startup")
-            return re.search(
-                r"^VIVIDO_SOCKET=(.+?); export VIVIDO_SOCKET$", startup.read_text(), re.MULTILINE
-            )
-
-        socket = wait(address, "presenter socket")[1]
-        window = str(
-            wait(lambda: json.loads(msg("list-windows"))["windows"], "subject window")[0]["window_id"]
-        )
-        peer = msg(
-            "create-window", "--no-activate", "-e", args.peer_vivi, "--fullscreen", args.peer_media
-        ).strip()
         peer_before = wait(lambda: sample(peer, True), "peer audio and video")
         peer_nodes = nodes(peer, peer_before["bindings"][0])
         (root / "start").touch()
@@ -343,66 +199,37 @@ def trial(args, root):
             **seek,
             peer=[peer_before, peer_during, peer_at_exit, peer_after],
         )
-    finally:
-        if socket and host.poll() is None:
-            try:
-                msg("quit")
-            except (OSError, subprocess.SubprocessError):
-                pass
-        try:
-            host.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            host.kill()
-            host.wait()
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["child"]:
-        child(Path(sys.argv[2]), *sys.argv[3:])
-    else:
-        parser = argparse.ArgumentParser(description=__doc__)
-        for option in ["vivido", "vivi", "media", "peer-vivi", "peer-media"]:
-            parser.add_argument("--" + option, type=Path, required=True)
-        parser.add_argument(
-            "--seek-media", type=Path, help="replacement file reopened by the local decoder at 7 s"
-        )
-        parser.add_argument(
-            "--paused", action="store_true", help="pause before seeking and verify the frozen target"
-        )
-        parser.add_argument("--seek-missing", action="store_true")
-        parser.add_argument("--missing", action="store_true")
-        parser.add_argument(
-            "--midstream",
-            choices=["loss", "control", "ended"],
-            help="check Pause and Resume after a missing or intact audio packet at 6 s, or a 4 s audio track",
-        )
-        args = parser.parse_args()
-        if args.paused and not (args.seek_media or args.midstream):
-            parser.error("--paused requires a seek trial")
-        if args.seek_missing and not args.seek_media:
-            parser.error("--seek-missing requires --seek-media")
-        if args.midstream and (args.missing or args.seek_media):
-            parser.error("--midstream exercises a single source with an available decoder")
-        args.vivido = args.vivido.resolve()
-        args.vivi = args.vivi.resolve()
-        args.peer_vivi = args.peer_vivi.resolve()
-        args.peer_media = args.peer_media.resolve()
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vivi-dec-") as work:
-            root = Path(work)
-            args.sampler = root / "output-state"
-            subprocess.run(
-                [
-                    "cc",
-                    "-std=c11",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    Path(__file__).parent / "fixtures/macos_output_state.c",
-                    "-framework",
-                    "CoreAudio",
-                    "-o",
-                    args.sampler,
-                ],
-                check=True,
-            )
-            print(json.dumps(trial(args, root)))
+    parser = argparse.ArgumentParser(description=__doc__)
+    for option in ["vivido", "vivi", "media", "peer-vivi", "peer-media"]:
+        parser.add_argument("--" + option, type=Path, required=True)
+    parser.add_argument(
+        "--seek-media", type=Path, help="replacement file reopened by the local decoder at 7 s"
+    )
+    parser.add_argument(
+        "--paused", action="store_true", help="pause before seeking and verify the frozen target"
+    )
+    parser.add_argument("--seek-missing", action="store_true")
+    parser.add_argument("--missing", action="store_true")
+    parser.add_argument(
+        "--midstream",
+        choices=["loss", "control", "ended"],
+        help="check Pause and Resume after a missing or intact audio packet at 6 s, or a 4 s audio track",
+    )
+    args = parser.parse_args()
+    if args.paused and not (args.seek_media or args.midstream):
+        parser.error("--paused requires a seek trial")
+    if args.seek_missing and not args.seek_media:
+        parser.error("--seek-missing requires --seek-media")
+    if args.midstream and (args.missing or args.seek_media):
+        parser.error("--midstream exercises a single source with an available decoder")
+    args.vivido = args.vivido.resolve()
+    args.vivi = args.vivi.resolve()
+    args.peer_vivi = args.peer_vivi.resolve()
+    args.peer_media = args.peer_media.resolve()
+    with tempfile.TemporaryDirectory(dir="/tmp", prefix="vivi-dec-") as work:
+        root = Path(work)
+        args.sampler = compile_output_sampler(root)
+        print(json.dumps(trial(args, root)))

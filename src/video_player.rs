@@ -712,7 +712,7 @@ pub fn play_in(
     let mut video_track = client.create_track(video_configuration, &RequestMetadata::default())?;
     let mut video_channel = Arc::new(client.open_track_channel(&video_track)?);
 
-    let remote = !crate::client::local_audio_allowed();
+    let local_audio_allowed = crate::client::local_audio_allowed();
     let audio_recovery = Arc::new(AudioRecoveryTarget::default());
     let mut volume_percent = 100_u32;
     let mut muted = false;
@@ -731,16 +731,16 @@ pub fn play_in(
         && presenter_audio.is_none()
         && !config.no_wait
         && !config.is_dry_run()
-        && !remote
+        && local_audio_allowed
     {
         LocalVideoAudio::open(client, path, info.first_pts_us, vivid_sdk::AudioGain::UNITY)
     } else {
         LocalVideoAudio::Disabled
     };
-    if info.has_audio && presenter_audio.is_none() && remote {
+    if info.has_audio && presenter_audio.is_none() && !local_audio_allowed {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "remote video audio requires a supported Vivid 1.5 audio track",
+            "presenter audio unavailable and local audio fallback is disabled",
         )
         .into());
     }

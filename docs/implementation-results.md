@@ -222,7 +222,13 @@ On macOS, ten mid-stream packet losses and ten intact controls passed across FFm
 and 9. Four shorter-audio controls and four decoder-opening controls also passed. Each peer
 advanced its original audio and video streams for a second after affected-owner cleanup.
 
-Linux distribution builds for these versions, presenter decoder failures,
+The [presenter admission fixture](../tests/presenter_decoder.py) also ran with two macOS
+presenters built from the same Vivido revision against different FFmpeg 9.0.1 decoder sets.
+Vivi refused a missing HEVC decoder. When the presenter lacked AAC or 24-bit PCM, Vivi used
+local CoreAudio if allowed. With local fallback disabled it reported the policy and exited.
+The independent VP9/Opus owner retained its bindings after each refusal.
+
+Linux distribution builds for these versions, post-admission presenter decoder failures,
 the full partial-write and remote reconnect matrix, and
 native Windows playback still need qualification. One dedicated Vivido
 regression instance stalled during application shutdown
