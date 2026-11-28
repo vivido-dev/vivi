@@ -36,6 +36,8 @@ class Foreground:
         self.env.update(XDG_RUNTIME_DIR=str(path), XDG_CONFIG_HOME=str(path), XDG_STATE_HOME=str(path),
                         XDG_DATA_HOME=str(path), AGENT_MESH_WATCH="off", SHELL="/bin/sh")
         self.target = f"{directory.name}-{role}"
+        if opts.drop_ssh:
+            self.env["VIVI_TEST_SSH_ROUTE"] = str(path)
         self.socket = path / "host"
         self.config = path / "mux.toml"
         q = lambda arg: shlex.quote(str(arg))
@@ -48,6 +50,14 @@ class Foreground:
 exec {q(opts.vivi)} --fullscreen {q(opts.media)}''')
         self.config.write_text("[general]\nshell = " + json.dumps(str(player)) + "\n")
         client = f"{q(opts.vvmux)} --config {q(self.config)}"
+        if opts.loopback_ssh:
+            # The remote login shares the test directory, but gets its own vvssh endpoints.
+            # Forward only the private mux paths. SSH provisions the outer Vivid session itself.
+            remote = script("remote-client", f'''test -n "$SSH_CONNECTION" && test "$VIVID_REMOTE" = 1 || exit 1
+printf '%s\\n' "$$" >> {q(path / "ssh-clients")}
+exec env XDG_RUNTIME_DIR={q(path)} XDG_CONFIG_HOME={q(path)} XDG_STATE_HOME={q(path)} \\
+    XDG_DATA_HOME={q(path)} AGENT_MESH_WATCH=off SHELL=/bin/sh {client} "$@"''')
+            client = shlex.join([*opts.loopback_ssh, str(remote)])
         # The same host PTY and inner process survive replacement of its vvmux foreground.
         shell = script("foreground", f'''{client} new -s {q(self.target)}
 for round in 1 2; do
@@ -114,6 +124,22 @@ exec /bin/sh''')
                               "mapped": track["outer_mapping_fresh"]} for kind, track in tracks.items()},
         }
 
+    def ssh_clients(self):
+        return [int(pid) for pid in (self.path / "ssh-clients").read_text().splitlines()]
+
+    def connections(self):
+        import fcntl
+        connected = set()
+        for path in self.path.glob("connected-*"):
+            try:
+                with path.open("rb") as marker:
+                    fcntl.flock(marker, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                connected.add(path.name)
+            except FileNotFoundError:
+                pass
+        return connected
+
     def sample(self):
         tracks = self.vivido("vivid", "tracks", "--window-id", str(self.window))["tracks"]
         physical = {t["kind"]: t for t in tracks if t["kind"] in ("audio", "video") and t["lifecycle"] == 1}
@@ -158,6 +184,9 @@ def run(opts, evidence):
         assert keys(peer_identity) == keys(owner_identity), "owners did not reuse the same inner IDs"
         assert peer_identity["pid"] != owner_identity["pid"], "targets reached the same producer"
         evidence["windows"] = [owner.visible_window(), peer.visible_window()]
+        if opts.loopback_ssh:
+            assert len(owner.ssh_clients()) == len(peer.ssh_clients()) == 1
+            peer_client, = peer.ssh_clients()
 
         for number, mode in enumerate(("playing", "paused"), 1):
             row = {"mode": mode}
@@ -174,7 +203,13 @@ def run(opts, evidence):
             peer_before = peer.sample()
             inner_before = owner.bindings()
             client = owner.mux("list-clients")["clients"][0]["client_id"]
-            owner.mux("detach-client", "--client-id", str(client))
+            if opts.drop_ssh:
+                peer_links = peer.connections()
+                affected_links = owner.connections()
+                assert peer_links and affected_links, "both SSH transports must be carrying playback"
+                (owner.path / "offline").touch()
+            else:
+                owner.mux("detach-client", "--client-id", str(client))
             wait_until("previous foreground exit", (owner.path / f"detached-{number}").exists)
             assert not owner.mux("list-clients")["clients"]
             detached_at = time.monotonic()
@@ -198,6 +233,10 @@ def run(opts, evidence):
             assert keys(hidden_end) == keys(owner_identity) and hidden_end["bridge"] is None
             row["detached_ms"] = round((time.monotonic() - detached_at) * 1000, 1)
             start = time.monotonic()
+            if opts.drop_ssh:
+                assert not owner.connections(), "affected SSH stream survived the link loss"
+                assert peer.connections() == peer_links, "peer changed SSH streams during link loss"
+                (owner.path / "offline").unlink()
             (owner.path / f"attach-{number}").touch()
             wait_until("fresh foreground client", lambda: any(c["client_id"] != client
                        for c in owner.mux("list-clients")["clients"]), started=start)
@@ -228,6 +267,19 @@ def run(opts, evidence):
                                    and s["receipt"] > first["receipt"] and s["paused"] is False
                                    and abs(s["audio_us"] - s["video_us"]) <= 80_000)
             row["continued"] = later
+            if opts.loopback_ssh:
+                clients = owner.ssh_clients()
+                assert len(set(clients)) == len(clients) == number + 1
+                assert peer.ssh_clients() == [peer_client]
+                os.kill(clients[-1], 0)
+                os.kill(peer_client, 0)
+                row["ssh_client_pids"] = {"affected": clients, "peer": peer_client}
+                if opts.drop_ssh:
+                    fresh_links = owner.connections()
+                    assert fresh_links and fresh_links.isdisjoint(affected_links)
+                    assert peer.connections() == peer_links
+                    row["ssh_connections"] = {"lost": len(affected_links), "replacement": len(fresh_links),
+                                              "uninterrupted_peer": len(peer_links)}
             owner.visible_window()
             peer.visible_window()
 
@@ -237,9 +289,18 @@ if __name__ == "__main__":
     for name in ("vivido", "vvmux", "vivi", "media", "output"):
         parser.add_argument("--" + name, type=lambda p: Path(p).resolve(), required=True)
     parser.add_argument("--headless", action="store_true")
+    parser.add_argument("--drop-ssh", action="store_true",
+                        help="use the loopback fixture's per-owner SSH link cut in both rounds")
+    parser.add_argument("--loopback-ssh", nargs=argparse.REMAINDER,
+                        help="last option: vvssh executable, connection options and loopback destination")
     parser.add_argument("--hold-seconds", type=int, choices=range(1, 301), default=2, metavar="SECONDS")
     options = parser.parse_args()
+    if options.drop_ssh and not options.loopback_ssh:
+        parser.error("--drop-ssh requires the loopback SSH fixture")
     report = {"mode": "headless" if options.headless else "native-windows", "deadline_s": 8, "rounds": []}
+    if options.loopback_ssh:
+        report["route"] = "vvssh-loopback-vvmux"
+        report["interruption"] = "transport-loss" if options.drop_ssh else "detach-client"
     try:
         run(options, report)
         report["passed"] = True
