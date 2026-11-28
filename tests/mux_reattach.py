@@ -46,7 +46,8 @@ class Foreground:
             output.write_text("#!/bin/sh\n" + source)
             output.chmod(0o700)
             return output
-        player = script("player", f'''echo "$$" > {q(path / "producer-pid")}
+        player = script("player", f'''if [ "$1" = "-c" ]; then exec /bin/sh "$@"; fi
+echo "$$" > {q(path / "producer-pid")}
 exec {q(opts.vivi)} --fullscreen {q(opts.media)}''')
         self.config.write_text("[general]\nshell = " + json.dumps(str(player)) + "\n")
         client = f"{q(opts.vvmux)} --config {q(self.config)}"
