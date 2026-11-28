@@ -12,6 +12,12 @@ import time
 from pathlib import Path
 
 
+def has_presented_picture(track):
+    # FLUSH clears the PRESENTED milestone while the old receipt can remain visible in status.
+    return (bool(track["milestones"] & (1 << 5)) and track["last_presentation_id"] > 0
+            and track["last_presented_pts_us"] is not None)
+
+
 def track_identity(track):
     return tuple(track[key] for key in ("window_id", "session_id", "context_id", "surface_id", "track_id"))
 
@@ -103,8 +109,8 @@ def main():
         pts = target * 1_000_000
         return wait_for(
             lambda v, a: v["channel_generation"] > old_video["channel_generation"]
-            and a["channel_generation"] > old_audio["channel_generation"] and v["last_presentation_id"] > 0
-            and v["last_presented_pts_us"] is not None and pts <= v["last_presented_pts_us"] <= pts + args.frame_us
+            and a["channel_generation"] > old_audio["channel_generation"] and has_presented_picture(v)
+            and pts <= v["last_presented_pts_us"] <= pts + args.frame_us
             and a["playback"]["paused"] is True and a["playback"]["clock_pts_us"] is not None
             and abs(a["playback"]["clock_pts_us"] - pts) < args.frame_us, "paused seek to requested frame", started)
 
@@ -161,7 +167,7 @@ def main():
                     if (video["kind"] == "video" and video["lifecycle"] == 1
                         and track_identity(video) == track_identity(old_video)
                         and video["channel_generation"] > old_video["channel_generation"]
-                        and video["media_epoch"] > old_video["media_epoch"] and pts is not None and pts >= target_us):
+                        and video["media_epoch"] > old_video["media_epoch"] and has_presented_picture(video) and pts >= target_us):
                         if first is None:
                             first = video
                         elif (binding(video) == binding(first) and pts >= first["last_presented_pts_us"] + 500_000
@@ -334,8 +340,8 @@ def main():
             and v["media_epoch"] > old_video["media_epoch"] and a["media_epoch"] > old_audio["media_epoch"]
             and v["channel_generation"] > video_gen
             and a["channel_generation"] > audio_gen and a["playback"]["paused"] is False
-            and a["playback"]["clock_pts_us"] is not None
-            and (v["last_presented_pts_us"] or 0) > target_us + args.frame_us,
+            and a["playback"]["clock_pts_us"] is not None and has_presented_picture(v)
+            and v["last_presented_pts_us"] > target_us + args.frame_us,
             "resume during seek", resume_started,
         )
         resume_ms = round((time.monotonic() - resume_started) * 1000, 1)
@@ -402,7 +408,7 @@ def main():
         command("key", "Enter")
         eof_video, eof_audio = wait_for(
             lambda v, a: v["channel_generation"] > old_video["channel_generation"]
-            and a["channel_generation"] > old_audio["channel_generation"] and v["last_presentation_id"] > 0
+            and a["channel_generation"] > old_audio["channel_generation"] and has_presented_picture(v)
             and v["last_presented_pts_us"] == args.paused_eof_pts_us and a["playback"]["paused"] is True
             and abs(a["playback"]["clock_pts_us"] - args.paused_eof_pts_us) < args.frame_us, "paused EOF", eof_start)
         trace("paused_eof_shown")

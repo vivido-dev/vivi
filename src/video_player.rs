@@ -524,6 +524,92 @@ impl Layout {
     }
 }
 
+#[derive(Default)]
+enum LocalVideoAudio {
+    #[default]
+    Disabled,
+    Playing(audio_player::AudioPlayback),
+    Ended,
+    Failed,
+}
+
+impl LocalVideoAudio {
+    fn open(
+        client: &VividClient,
+        path: &Path,
+        origin_us: Option<i64>,
+        gain: vivid_sdk::AudioGain,
+    ) -> Self {
+        match audio_player::prepare_video(path, origin_us) {
+            Ok(output) => {
+                output.set_gain(gain);
+                Self::Playing(output)
+            }
+            Err(error) => {
+                client.verbose(format_args!(
+                    "audio disabled for {} after local output preparation failed: {error}",
+                    path.display()
+                ));
+                Self::Failed
+            }
+        }
+    }
+
+    fn output(&self) -> Option<&audio_player::AudioPlayback> {
+        match self {
+            Self::Playing(output) => Some(output),
+            _ => None,
+        }
+    }
+
+    fn unavailable(&self) -> bool {
+        matches!(self, Self::Disabled | Self::Failed)
+    }
+
+    fn stop(&mut self) {
+        if matches!(self, Self::Playing(_)) {
+            *self = Self::Ended;
+        }
+    }
+
+    fn reopen(
+        &mut self,
+        client: &VividClient,
+        path: &Path,
+        target_pts: i64,
+        gain: vivid_sdk::AudioGain,
+    ) {
+        // Only a route selected for local playback can retry beyond a bad audio packet.
+        if !matches!(self, Self::Disabled) && crate::client::local_audio_allowed() {
+            *self = Self::open(client, path, Some(target_pts), gain);
+        }
+    }
+
+    fn reap_finished(&mut self, client: &VividClient) {
+        if let Self::Playing(output) = self
+            && output.is_finished()
+        {
+            match output.wait() {
+                Ok(()) => *self = Self::Ended,
+                Err(error) => self.fail(client, error),
+            }
+        }
+    }
+
+    fn start(&mut self, client: &VividClient) {
+        if let Self::Playing(output) = self
+            && let Err(error) = output.start()
+        {
+            self.fail(client, error);
+        }
+    }
+
+    fn fail(&mut self, client: &VividClient, error: io::Error) {
+        *self = Self::Failed;
+        client.verbose(format_args!("local audio playback failed: {error}"));
+    }
+}
+
 pub fn play(
     config: &Config,
     client: &mut VividClient,
@@ -641,24 +727,15 @@ pub fn play_in(
     let mut retained_audio = presenter_audio
         .as_ref()
         .map(retirement::AudioIdentity::capture);
-    let mut local_audio: Option<audio_player::AudioPlayback> = if info.has_audio
+    let mut local_audio = if info.has_audio
         && presenter_audio.is_none()
         && !config.no_wait
         && !config.is_dry_run()
         && !remote
     {
-        match audio_player::prepare_video(path, info.first_pts_us) {
-            Ok(audio) => Some(audio),
-            Err(error) => {
-                client.verbose(format_args!(
-                    "audio disabled for {} after local output preparation failed: {error}",
-                    path.display()
-                ));
-                None
-            }
-        }
+        LocalVideoAudio::open(client, path, info.first_pts_us, vivid_sdk::AudioGain::UNITY)
     } else {
-        None
+        LocalVideoAudio::Disabled
     };
     if info.has_audio && presenter_audio.is_none() && remote {
         return Err(io::Error::new(
@@ -777,6 +854,7 @@ pub fn play_in(
             }
             let packets_before_generation = packet_id;
             while let Some(media) = demuxer.next_media_packet()? {
+                local_audio.reap_finished(client);
                 let EncodedMediaPacket::Video(mut packet) = media else {
                     continue;
                 };
@@ -809,7 +887,7 @@ pub fn play_in(
                 }
                 if let Some(ui) = ui.as_ref() {
                     ui.set_audio_unavailable(
-                        info.has_audio && presenter_audio.is_none() && local_audio.is_none(),
+                        info.has_audio && presenter_audio.is_none() && local_audio.unavailable(),
                     );
                     let mut seek_target = None;
                     loop {
@@ -853,7 +931,7 @@ pub fn play_in(
                                         presenter_audio
                                             .as_ref()
                                             .map(PresenterAudioControl::running),
-                                        local_audio.as_ref(),
+                                        &mut local_audio,
                                         VideoPauseState {
                                             timeline: &mut timeline,
                                             paused_seek: Some(&mut paused_seek),
@@ -904,7 +982,7 @@ pub fn play_in(
                                         volume_percent = next;
                                         ui.set_volume_percent(Some(next));
                                         ui.set_message(format!("Volume {next}%"));
-                                    } else if let Some(audio) = local_audio.as_ref() {
+                                    } else if let Some(audio) = local_audio.output() {
                                         audio.set_volume_percent(if muted { 0 } else { next });
                                         volume_percent = next;
                                         ui.set_volume_percent(Some(next));
@@ -919,7 +997,7 @@ pub fn play_in(
                                     toggle_mute(
                                         client,
                                         presenter_audio.as_ref().map(|audio| &audio.track),
-                                        local_audio.as_ref(),
+                                        local_audio.output(),
                                         volume_percent,
                                         &mut muted,
                                         ui,
@@ -953,7 +1031,10 @@ pub fn play_in(
                                 == video_track.channel_generation()
                                 && status.media_epoch == epoch
                                 && status.last_presentation_id != 0
-                                && pre_roll.accepted_picture(status.last_presented_pts_us);
+                                && pre_roll.accepted_picture(
+                                    status.milestones,
+                                    status.last_presented_pts_us,
+                                );
                             if !pre_roll.observed
                                 && pre_roll.started_at.elapsed() >= PLAYBACK_START_TIMEOUT
                             {
@@ -1131,7 +1212,7 @@ pub fn play_in(
                         let position = hold.position.map(|position| position.pts_us.saturating_sub(timeline_origin_us).max(0) as u64);
                         timeline.hold(hold.held || hold.recovery_required, position);
                         if !hold.held && !hold.recovery_required { timeline.started(); }
-                        if let Some(audio) = local_audio.as_ref() { audio.pause(); }
+                        if let Some(audio) = local_audio.output() { audio.pause(); }
                         if let Some(ui) = ui.as_ref() {
                             ui.set_message(if hold.held { "Held — pane not visible" } else { "Buffering" });
                             ui.set_position_us(timeline.current_us());
@@ -1167,7 +1248,7 @@ pub fn play_in(
                         recovery_attempt = None;
                         timeline.hold(false, None);
                         timeline.started();
-                        if let Some(audio) = local_audio.as_ref() { let _ = audio.start(); }
+                        local_audio.start(client);
                     }
                 }
                 if let Some(attempt) = recovery_attempt.as_mut()
@@ -1203,7 +1284,7 @@ pub fn play_in(
                                     client,
                                     &video_track,
                                     presenter_audio.as_ref().map(PresenterAudioControl::running),
-                                    local_audio.as_ref(),
+                                    &mut local_audio,
                                     VideoPauseState {
                                         timeline: &mut timeline,
                                         paused_seek: Some(&mut paused_seek),
@@ -1253,7 +1334,7 @@ pub fn play_in(
                                     volume_percent = next;
                                     ui.set_volume_percent(Some(next));
                                     ui.set_message(format!("Volume {next}%"));
-                                } else if let Some(audio) = local_audio.as_ref() {
+                                } else if let Some(audio) = local_audio.output() {
                                     audio.set_volume_percent(if muted { 0 } else { next });
                                     volume_percent = next;
                                     ui.set_volume_percent(Some(next));
@@ -1268,7 +1349,7 @@ pub fn play_in(
                                 toggle_mute(
                                     client,
                                     presenter_audio.as_ref().map(|audio| &audio.track),
-                                    local_audio.as_ref(),
+                                    local_audio.output(),
                                     volume_percent,
                                     &mut muted,
                                     ui,
@@ -1286,7 +1367,6 @@ pub fn play_in(
                         &surface,
                         &video_track,
                         &mut presenter_audio,
-                        &mut local_audio,
                         play_start_override.unwrap_or_else(|| first_pts.unwrap_or(packet.pts_us)),
                         group_primed && timeline.is_paused(),
                     )?;
@@ -1298,7 +1378,7 @@ pub fn play_in(
                             client,
                             &video_track,
                             presenter_audio.as_ref().map(PresenterAudioControl::running),
-                            local_audio.as_ref(),
+                            local_audio.output(),
                         )?;
                     } else {
                         timeline.started();
@@ -1436,7 +1516,6 @@ pub fn play_in(
                         &surface,
                         &video_track,
                         &mut presenter_audio,
-                        &mut local_audio,
                         play_start_override.unwrap_or_else(|| first_pts.unwrap_or(packet.pts_us)),
                         group_primed && timeline.is_paused(),
                     )?;
@@ -1451,7 +1530,7 @@ pub fn play_in(
                             client,
                             &video_track,
                             presenter_audio.as_ref().map(PresenterAudioControl::running),
-                            local_audio.as_ref(),
+                            local_audio.output(),
                         )?;
                     } else {
                         timeline.started();
@@ -1529,7 +1608,6 @@ pub fn play_in(
                     &surface,
                     &video_track,
                     &mut presenter_audio,
-                    &mut local_audio,
                     play_start_override.unwrap_or_else(|| first_pts.unwrap_or(0)),
                     group_primed && timeline.is_paused(),
                 )?;
@@ -1543,7 +1621,7 @@ pub fn play_in(
                         client,
                         &video_track,
                         presenter_audio.as_ref().map(PresenterAudioControl::running),
-                        local_audio.as_ref(),
+                        local_audio.output(),
                     )?;
                 } else {
                     timeline.started();
@@ -1588,7 +1666,7 @@ pub fn play_in(
                                         track: &audio_track,
                                         producer_pause: Some(&audio.pause),
                                     }),
-                                    None,
+                                    &mut local_audio,
                                     VideoPauseState {
                                         timeline: &mut timeline,
                                         paused_seek: Some(&mut paused_seek),
@@ -1845,14 +1923,6 @@ pub fn play_in(
                     {
                         client.verbose(format_args!("presenter audio drain failed: {error}"));
                     }
-                    if let Some(audio) = local_audio.as_mut()
-                        && let Err(error) = audio.wait()
-                    {
-                        client.verbose(format_args!(
-                            "local audio completion failed for {}: {error}",
-                            path.display()
-                        ));
-                    }
                     Ok(retirement::Step::End)
                 }
                 WaitOutcome::Quit => Ok(retirement::Step::End),
@@ -1932,7 +2002,7 @@ pub fn play_in(
                 if let Some(audio) = presenter_audio.as_ref() {
                     audio.pause.pause();
                 }
-                if let Some(audio) = local_audio.as_ref() {
+                if let Some(audio) = local_audio.output() {
                     audio.pause();
                 }
                 let Some(resume) = retirement::wait(
@@ -2000,7 +2070,7 @@ fn wait_for_playback_end(
     volume_percent: &mut u32,
     muted: &mut bool,
     timeline: &mut PlaybackTimeline,
-    local_audio: &mut Option<audio_player::AudioPlayback>,
+    local_audio: &mut LocalVideoAudio,
     timeline_origin_us: i64,
     duration_us: Option<u64>,
     info: &VideoInfo,
@@ -2024,6 +2094,7 @@ fn wait_for_playback_end(
     let mut buffering = true;
     let observed_hold_serial = track.playback_hold().map_or(0, |hold| hold.serial);
     loop {
+        local_audio.reap_finished(client);
         if retirement::needs_restart(client, track, *replacing) {
             return Err(io::Error::new(
                 io::ErrorKind::Interrupted,
@@ -2059,7 +2130,7 @@ fn wait_for_playback_end(
                         position.pts_us.saturating_sub(timeline_origin_us).max(0) as u64
                     }),
                 );
-                if let Some(audio) = local_audio.as_ref() {
+                if let Some(audio) = local_audio.output() {
                     audio.pause();
                 }
             } else if status.playback_state.as_ref().is_some_and(|fields| {
@@ -2069,12 +2140,13 @@ fn wait_for_playback_end(
             }) {
                 timeline.hold(false, None);
                 timeline.started();
-                if let Some(audio) = local_audio.as_ref() {
-                    let _ = audio.start();
-                }
+                local_audio.start(client);
             }
         }
         if let Some(ui) = ui {
+            ui.set_audio_unavailable(
+                info.has_audio && audio.is_none() && local_audio.unavailable(),
+            );
             let current = timeline.current_us();
             ui.set_position_us(current.min(duration_us.unwrap_or(u64::MAX)));
             let mut seek_target = None;
@@ -2087,7 +2159,7 @@ fn wait_for_playback_end(
                             client,
                             track,
                             audio.map(PresenterAudioControl::drained),
-                            local_audio.as_ref(),
+                            local_audio,
                             VideoPauseState {
                                 timeline,
                                 paused_seek: None,
@@ -2131,7 +2203,7 @@ fn wait_for_playback_end(
                         toggle_mute(
                             client,
                             audio,
-                            local_audio.as_ref(),
+                            local_audio.output(),
                             *volume_percent,
                             muted,
                             ui,
@@ -2208,10 +2280,7 @@ fn wait_for_playback_end(
             track
         } else if !audio_ended {
             audio.expect("pending audio has a track")
-        } else if local_audio
-            .as_ref()
-            .is_some_and(|audio| !audio.is_finished())
-        {
+        } else if local_audio.output().is_some() {
             thread::sleep(Duration::from_millis(10));
             continue;
         } else {
@@ -2411,7 +2480,7 @@ struct SeekTransition<'a> {
     retained: &'a mut Option<retirement::AudioIdentity>,
     metadata: Option<RequestMetadata>,
     recovery: Arc<AudioRecoveryTarget>,
-    local_audio: &'a mut Option<audio_player::AudioPlayback>,
+    local_audio: &'a mut LocalVideoAudio,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SeekActivation {
@@ -2466,16 +2535,15 @@ fn seek_video_generation(
         recovery,
         local_audio,
         retained: _,
-        gain: _,
+        gain,
         was_paused,
         resume_ui,
     } = transition;
     if !paused {
         client.pause(video)?;
     }
-    let restart_local = local_audio.is_some();
     // Stop the old local worker before opening the replacement device.
-    local_audio.take();
+    local_audio.stop();
     *epoch = epoch
         .checked_add(1)
         .ok_or_else(|| io::Error::other("video epoch exhausted"))?;
@@ -2580,9 +2648,7 @@ fn seek_video_generation(
             )
         })
         .transpose()?;
-    if restart_local && crate::client::local_audio_allowed() {
-        *local_audio = Some(audio_player::prepare_video(path, Some(target_pts))?);
-    }
+    local_audio.reopen(client, path, target_pts, gain);
     Ok((audio, activation))
 }
 
@@ -2994,8 +3060,10 @@ impl PausedSeekPreRoll {
         self.last_input.elapsed() >= SEEK_OUTPUT_GRACE
     }
 
-    fn accepted_picture(&self, presented_pts: i64) -> bool {
-        (self.target_pts_us..=self.highest_input_pts).contains(&presented_pts)
+    fn accepted_picture(&self, milestones: u64, presented_pts: i64) -> bool {
+        // FLUSH clears PRESENTED. The historical receipt and position may still describe the old frame.
+        milestones & vivid_sdk::MILESTONE_PRESENTED != 0
+            && (self.target_pts_us..=self.highest_input_pts).contains(&presented_pts)
     }
 
     // Count the interval from receipt, so a slow status reply leaves time to deliver media.
@@ -3279,11 +3347,12 @@ fn toggle_video_pause(
     client: &mut VividClient,
     video: &Track,
     presenter_audio: Option<PresenterAudioControl<'_>>,
-    local_audio: Option<&audio_player::AudioPlayback>,
+    local_audio: &mut LocalVideoAudio,
     state: VideoPauseState<'_>,
     timeline_origin_us: i64,
     started: bool,
 ) -> io::Result<()> {
+    local_audio.reap_finished(client);
     client.invalidate_clock_observation();
     // A replacement may be paused and healthy while still priming. Resume may
     // admit its synchronized PLAY; the native barrier decides when clocks start.
@@ -3322,19 +3391,17 @@ fn toggle_video_pause(
             if let Some(pause) = presenter_audio.and_then(|audio| audio.producer_pause) {
                 pause.resume();
             }
-            if let Some(audio) = local_audio {
-                audio.resume()?;
-            }
+            local_audio.start(client);
             timeline.resume();
         } else {
             timeline.unpause_before_start();
         }
     } else {
         if started {
-            pause_video_outputs(client, video, presenter_audio, local_audio)?;
+            pause_video_outputs(client, video, presenter_audio, local_audio.output())?;
         }
         timeline.pause();
-        if started && let Some(audio) = local_audio {
+        if started && let Some(audio) = local_audio.output() {
             timeline.seek(
                 audio
                     .position_pts_us()
@@ -3342,7 +3409,7 @@ fn toggle_video_pause(
                     .max(0) as u64,
             );
         }
-        if started && local_audio.is_none() && client.track_query_handle().is_some() {
+        if started && local_audio.output().is_none() && client.track_query_handle().is_some() {
             let position = crate::playback_ui::paused_position(
                 client,
                 presenter_audio.map_or(video, |audio| audio.track),
@@ -3386,17 +3453,12 @@ fn video_start_ready(
     Ok(true)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Keeps paused group priming scoped to startup"
-)]
 fn start_video_playback(
     config: &Config,
     client: &mut VividClient,
     surface: &vivid_sdk::Surface,
     video: &Track,
     presenter_audio: &mut Option<PresenterAudio>,
-    _local_audio: &mut Option<audio_player::AudioPlayback>,
     start_pts_us: i64,
     paused_primed: bool,
 ) -> io::Result<()> {
@@ -4045,10 +4107,11 @@ mod tests {
         }
         assert_eq!(pre_roll.target_pts_us, TARGET);
         pre_roll.accept_input(TARGET - 20_000, TARGET - 20_000);
-        assert!(!pre_roll.accepted_picture(TARGET));
+        assert!(!pre_roll.accepted_picture(vivid_sdk::MILESTONE_PRESENTED, TARGET));
         pre_roll.accept_input(TARGET, TARGET);
-        assert!(!pre_roll.accepted_picture(TARGET + 1_000_000));
-        assert!(pre_roll.accepted_picture(TARGET));
+        assert!(!pre_roll.accepted_picture(MILESTONE_OUTPUT_READY, TARGET));
+        assert!(!pre_roll.accepted_picture(vivid_sdk::MILESTONE_PRESENTED, TARGET + 1_000_000));
+        assert!(pre_roll.accepted_picture(vivid_sdk::MILESTONE_PRESENTED, TARGET));
         pre_roll.observed = true;
         assert_eq!(pre_roll.step(true), PreRollStep::Done);
     }
@@ -4348,7 +4411,7 @@ mod tests {
                 track: &audio,
                 producer_pause: Some(&audio_pause),
             }),
-            None,
+            &mut LocalVideoAudio::default(),
             VideoPauseState {
                 timeline: &mut timeline,
                 paused_seek: Some(&mut paused_seek),

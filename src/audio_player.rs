@@ -153,8 +153,15 @@ mod platform {
         }
 
         pub fn set_volume_percent(&self, percent: u32) {
-            let gain = (percent.min(200) as f32 / 100.0).to_bits();
-            self.shared.gain_bits.store(gain, Ordering::SeqCst);
+            self.set_gain(
+                vivid_sdk::AudioGain::from_percent(percent).unwrap_or(vivid_sdk::AudioGain::MAX),
+            );
+        }
+
+        pub fn set_gain(&self, gain: vivid_sdk::AudioGain) {
+            self.shared
+                .gain_bits
+                .store(gain.as_f32().to_bits(), Ordering::SeqCst);
         }
 
         pub fn wait(&mut self) -> io::Result<()> {
@@ -459,6 +466,8 @@ mod platform_stub {
         }
 
         pub fn set_volume_percent(&self, _percent: u32) {}
+
+        pub fn set_gain(&self, _gain: vivid_sdk::AudioGain) {}
     }
 
     pub fn prepare_video(_path: &Path, _video_origin_us: Option<i64>) -> io::Result<AudioPlayback> {

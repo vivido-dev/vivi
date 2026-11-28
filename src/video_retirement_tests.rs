@@ -619,7 +619,7 @@ fn replacement_advances_each_members_own_media_epoch() {
             retained: &mut retained,
             metadata,
             recovery,
-            local_audio: &mut None,
+            local_audio: &mut LocalVideoAudio::default(),
         },
     )
     .unwrap();
@@ -656,7 +656,7 @@ fn replacement_advances_each_members_own_media_epoch() {
         &mut client,
         &video,
         next.as_ref().map(PresenterAudioControl::running),
-        None,
+        &mut LocalVideoAudio::default(),
         VideoPauseState {
             timeline: &mut timeline,
             paused_seek: None,

@@ -246,7 +246,7 @@ pub(super) fn replace(
         resume_ui: _,
     } = transition;
     let metadata = metadata.map_or_else(seek_request_metadata, Ok)?;
-    let restart_local = local_audio.take().is_some();
+    local_audio.stop();
     if let SeekAudio::Running(Some(audio)) = &audio {
         audio.pause.stop(&audio.stop);
     }
@@ -326,9 +326,7 @@ pub(super) fn replace(
     {
         client.set_audio_gain(&audio.track, gain)?;
     }
-    if restart_local && crate::client::local_audio_allowed() {
-        *local_audio = Some(audio_player::prepare_video(path, Some(target_pts))?);
-    }
+    local_audio.reopen(client, path, target_pts, gain);
     Ok((audio, SeekActivation::LinkedPaused))
 }
 

@@ -204,7 +204,25 @@ segment duration. Both owners start linked playback. When the affected producer 
 The peer kept its bindings and advanced during the hold and after cleanup. All 16 controls
 using playlists with declared durations passed at 0 and 400 ms RTT.
 
-Linux distribution builds for these versions, native decoder failures,
+On the direct macOS route, local audio decoder setup used to terminate a playable video when
+a seek reopened an audio codec absent from the producer’s FFmpeg build. Vivi now preserves
+video if optional local audio cannot open, including on seek and track replacement.
+The two-owner [local decoder fixture](../tests/local_decoder.py) exercised startup and
+playing and paused seeks on FFmpeg 5.1.10, 6.1.6, 7.1.5 and 9.0.1. It measured CoreAudio
+output for the producer PID, the target frame PTS and scene identity, and peer progress
+after cleanup. All 12 missing-decoder trials and 15 working-decoder controls passed.
+
+One missing AC-3 packet at 6.011 seconds previously stopped the local audio worker and left
+Pause and Resume using its retired clock. The player now reports the failure once, shows
+**Audio unavailable**, and preserves video pause/resume on the presenter clock. An explicit seek
+into intact audio reopens local output with the selected gain. Normal audio EOS also permits a
+later seek back into the audio. The player and playback fixtures require the current generation's
+PRESENTED milestone before treating a retained receipt and PTS as evidence of a paused seek.
+On macOS, ten mid-stream packet losses and ten intact controls passed across FFmpeg 5, 6, 7
+and 9. Four shorter-audio controls and four decoder-opening controls also passed. Each peer
+advanced its original audio and video streams for a second after affected-owner cleanup.
+
+Linux distribution builds for these versions, presenter decoder failures,
 the full partial-write and remote reconnect matrix, and
 native Windows playback still need qualification. One dedicated Vivido
 regression instance stalled during application shutdown
