@@ -30,3 +30,14 @@ class PeerProgressTest(unittest.TestCase):
             AssertionError, "peer presenter session changed"
         ):
             peer_progress(self.peer, self.before)
+
+    def test_missing_peer_sample_records_loss_before_interruption(self):
+        evidence = {}
+        diagnostic = {"inner": [{"kind": "video", "keyframe_needed": True}], "outer": []}
+        with (
+            patch.object(self.peer, "sample", return_value=None),
+            patch.object(self.peer, "playback_diagnostic", return_value=diagnostic),
+            self.assertRaisesRegex(RuntimeError, "peer lost linked playback before playing interruption"),
+        ):
+            self.peer.interruption_sample(evidence, "peer", "playing")
+        self.assertEqual(evidence, {"pre_interruption_diagnostic": diagnostic})

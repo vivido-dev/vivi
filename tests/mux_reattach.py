@@ -172,6 +172,16 @@ exec /bin/sh''')
                 "outer_video": [video[k] for k in ("context_id", "surface_id", "track_id", "channel_generation", "media_epoch")],
                 "outer_audio": [audio[k] for k in ("context_id", "surface_id", "track_id", "channel_generation", "media_epoch")]}
 
+    def interruption_sample(self, evidence, role, mode):
+        sample = self.sample()
+        if sample is None:
+            try:
+                evidence["pre_interruption_diagnostic"] = self.playback_diagnostic()
+            except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
+                evidence["pre_interruption_diagnostic"] = {"observation_error": type(error).__name__}
+            raise RuntimeError(f"{role} lost linked playback before {mode} interruption")
+        return sample
+
     def observed(self, label, predicate, started=None):
         def sample():
             s = self.sample()
@@ -228,8 +238,8 @@ def run(opts, evidence):
                 owner.observed("exact paused seek", lambda s: s["paused"] is True
                                and s["video_us"] == 20_000_000 and abs(s["audio_us"] - 20_000_000) < 41_667)
             sampled_at = time.monotonic()
-            row["before"] = owner.sample()
-            peer_before = peer.sample()
+            row["before"] = owner.interruption_sample(row, "affected owner", mode)
+            peer_before = peer.interruption_sample(row, "peer", mode)
             row["peer_before"] = peer_before
             inner_before = owner.bindings()
             client = owner.mux("list-clients")["clients"][0]["client_id"]
